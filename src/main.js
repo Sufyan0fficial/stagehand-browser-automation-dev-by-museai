@@ -6,7 +6,7 @@ import {
   chromeExecutable,
   listChromeProfiles,
   isChromeRunning,
-  closeChrome,
+  prepareIsolatedUserDataDir,
 } from "./profiles.js";
 import { ensurePiaExtension, PIA_LOCATIONS } from "./pia.js";
 import { runProfile } from "./automation.js";
@@ -87,7 +87,7 @@ ipcMain.handle("save-llm", (_e, { model, apiKey }) => {
 // extension download happens first (Start reuses it). Both: launch the
 // profile with PIA loaded -> log in -> select location -> connect ->
 // verify IP -> leave Chrome open.
-async function handleRun(profileDir, mode, closeChromeFirst = false) {
+async function handleRun(profileDir, mode) {
   if (running.has(profileDir)) {
     return { ok: false, error: "This profile is already being processed." };
   }
@@ -99,26 +99,21 @@ async function handleRun(profileDir, mode, closeChromeFirst = false) {
     const profile = listChromeProfiles(userDataDir).find((p) => p.dir === profileDir);
     if (!profile) throw new Error(`Profile "${profileDir}" not found.`);
 
-    if (isChromeRunning(userDataDir)) {
-      if (!closeChromeFirst) {
-        return {
-          ok: false,
-          code: "CHROME_RUNNING",
-          error:
-            "Chrome is already open. Automation needs to launch the profile itself — " +
-            "close all Chrome windows first (your tabs/session are restored by Chrome).",
-        };
-      }
-      const closed = await closeChrome(log);
-      if (!closed) throw new Error("Could not close Chrome. Close it manually and retry.");
-    }
+    // Launch ONLY this profile, in its own isolated Chrome process, via a
+    // launcher User Data dir that links to the real profile folder. The
+    // user's main Chrome and other profiles are never touched.
+    const launchUserDataDir = prepareIsolatedUserDataDir(
+      userDataDir,
+      profileDir,
+      app.getPath("userData")
+    );
 
     const extension = await ensurePiaExtension(app.getPath("userData"), log);
     const llmKey = decryptSecret(settings.llmApiKeyEnc);
 
     const result = await runProfile({
       profile,
-      userDataDir,
+      userDataDir: launchUserDataDir,
       chromeExe: chromeExecutable(),
       extension,
       credentials: {
@@ -143,8 +138,8 @@ async function handleRun(profileDir, mode, closeChromeFirst = false) {
 }
 
 ipcMain.handle("setup-profile", (_e, arg) =>
-  handleRun(arg?.profileDir ?? arg, "setup", !!arg?.closeChromeFirst)
+  handleRun(arg?.profileDir ?? arg, "setup")
 );
 ipcMain.handle("start-profile", (_e, arg) =>
-  handleRun(arg?.profileDir ?? arg, "start", !!arg?.closeChromeFirst)
+  handleRun(arg?.profileDir ?? arg, "start")
 );

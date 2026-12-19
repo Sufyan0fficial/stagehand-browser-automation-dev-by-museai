@@ -34,15 +34,20 @@ export async function runProfile({
       "--enable-unsafe-extension-debugging",
       "--no-first-run",
       "--no-default-browser-check",
+      "--hide-crash-restore-bubble",
+      "--disable-session-crashed-bubble",
+      "--noerrdialogs",
     ],
   });
 
   let stagehand = null;
   try {
+    log("Chrome launched. Connecting Stagehand…");
     stagehand = await Stagehand.create({
       browser,
       ...(model?.apiKey ? { model } : {}),
     });
+    log("Stagehand connected.");
 
     // Work out the extension's real ID in this profile. Prefer the ID
     // derived from the manifest key; otherwise ask Chrome's profile data

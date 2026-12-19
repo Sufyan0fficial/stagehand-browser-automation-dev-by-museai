@@ -151,3 +151,42 @@ export async function closeChrome(log = () => {}) {
   log(closed ? "Chrome closed." : "Chrome is still running — close it manually and retry.");
   return closed;
 }
+
+/**
+ * Prepare an isolated "User Data" folder for launching ONE profile without
+ * touching the user's main Chrome instance or other profiles.
+ *
+ * Chrome's singleton lock is per User Data dir, so launching with the real
+ * dir while Chrome is open just forwards to the running instance. Instead:
+ *   <baseDir>/<profileDir>/            <- isolated User Data dir
+ *     Local State                      <- copied (holds os_crypt key so
+ *                                         cookies/passwords still decrypt)
+ *     <profileDir> -> junction/symlink to the real profile folder
+ * The profile's actual files (cookies, extensions, settings) are shared,
+ * so logins persist in the real profile. Other profiles are untouched.
+ * Caveat: don't open the same profile manually while automation runs it.
+ */
+export function prepareIsolatedUserDataDir(realUserDataDir, profileDir, baseDir) {
+  const launcherDir = path.join(baseDir, "launchers", profileDir);
+  fs.mkdirSync(launcherDir, { recursive: true });
+
+  const localStateSrc = path.join(realUserDataDir, "Local State");
+  if (fs.existsSync(localStateSrc)) {
+    fs.copyFileSync(localStateSrc, path.join(launcherDir, "Local State"));
+  }
+
+  const linkPath = path.join(launcherDir, profileDir);
+  const targetPath = path.join(realUserDataDir, profileDir);
+  let linkOk = false;
+  try {
+    linkOk =
+      fs.lstatSync(linkPath).isSymbolicLink() &&
+      path.resolve(fs.readlinkSync(linkPath)) === path.resolve(targetPath);
+  } catch {}
+  if (!linkOk) {
+    fs.rmSync(linkPath, { recursive: true, force: true });
+    // 'junction' works on Windows without admin rights; ignored elsewhere.
+    fs.symlinkSync(targetPath, linkPath, "junction");
+  }
+  return launcherDir;
+}

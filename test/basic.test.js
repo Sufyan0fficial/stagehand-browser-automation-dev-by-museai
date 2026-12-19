@@ -45,3 +45,20 @@ test("crxToZip strips the CRX3 header", () => {
   const out = new AdmZip(crxToZip(crx));
   assert.equal(out.readAsText("manifest.json"), '{"name":"PIA"}');
 });
+
+import { prepareIsolatedUserDataDir } from "../src/profiles.js";
+
+test("prepareIsolatedUserDataDir links the real profile and copies Local State", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pia-launcher-"));
+  const userData = path.join(root, "User Data");
+  fs.mkdirSync(path.join(userData, "Profile 4"), { recursive: true });
+  fs.writeFileSync(path.join(userData, "Local State"), "{}");
+  fs.writeFileSync(path.join(userData, "Profile 4", "Preferences"), "{}");
+
+  const launcher = prepareIsolatedUserDataDir(userData, "Profile 4", root);
+  assert.ok(fs.existsSync(path.join(launcher, "Local State")));
+  // Reading through the link reaches the real profile files.
+  assert.ok(fs.existsSync(path.join(launcher, "Profile 4", "Preferences")));
+  // Idempotent on second run.
+  assert.equal(prepareIsolatedUserDataDir(userData, "Profile 4", root), launcher);
+});
