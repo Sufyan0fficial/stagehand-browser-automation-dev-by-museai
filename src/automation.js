@@ -10,6 +10,51 @@ import { PIA_EXTENSION_ID, discoverExtensionId } from "./pia.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Install/load the unpacked PIA extension via CDP Extensions.loadUnpacked.
+ * Branded Chrome 137+ ignores --load-extension; this is the officially
+ * supported replacement (needs --enable-unsafe-extension-debugging).
+ * Returns the extension ID Chrome reports.
+ */
+async function loadExtensionViaCdp(cdpUrl, extensionDir, log) {
+  if (!cdpUrl) throw new Error("No CDP URL available from Stagehand browser.");
+  // cdpUrl may be http://127.0.0.1:port — resolve the websocket endpoint.
+  let wsUrl = cdpUrl;
+  if (/^https?:\/\//.test(cdpUrl)) {
+    const res = await fetch(new URL("/json/version", cdpUrl));
+    const info = await res.json();
+    wsUrl = info.webSocketDebuggerUrl;
+  }
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    const timer = setTimeout(() => {
+      try { ws.close(); } catch {}
+      reject(new Error("Extensions.loadUnpacked timed out after 30s"));
+    }, 30000);
+    ws.onopen = () => {
+      ws.send(JSON.stringify({
+        id: 1,
+        method: "Extensions.loadUnpacked",
+        params: { path: extensionDir },
+      }));
+    };
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.id !== 1) return;
+        clearTimeout(timer);
+        try { ws.close(); } catch {}
+        if (msg.error) reject(new Error(`Extensions.loadUnpacked: ${msg.error.message || JSON.stringify(msg.error)}`));
+        else resolve(msg.result?.id);
+      } catch {}
+    };
+    ws.onerror = (e) => {
+      clearTimeout(timer);
+      reject(new Error(`CDP websocket error: ${e.message || "unknown"}`));
+    };
+  });
+}
+
 export async function runProfile({
   profile, // { dir, name }
   userDataDir,
@@ -43,17 +88,33 @@ export async function runProfile({
   let stagehand = null;
   try {
     log("Chrome launched. Connecting Stagehand…");
-    stagehand = await Stagehand.create({
-      browser,
-      ...(model?.apiKey ? { model } : {}),
-    });
+    try {
+      stagehand = await Stagehand.create({
+        browser,
+        ...(model?.apiKey ? { model } : {}),
+      });
+    } catch (e) {
+      log(`Stagehand connect failed (${e.message}); retrying once…`);
+      await sleep(3000);
+      stagehand = await Stagehand.create({
+        browser,
+        ...(model?.apiKey ? { model } : {}),
+      });
+    }
     log("Stagehand connected.");
+
+    // Load the PIA extension into this profile (Chrome 137+ ignores
+    // --load-extension, so use CDP Extensions.loadUnpacked).
+    log("Loading PIA extension into the profile…");
+    const loadedId = await loadExtensionViaCdp(browser.cdpUrl, extension.dir, log);
+    log(`PIA extension loaded (ID: ${loadedId || "?"}).`);
+    await sleep(1500);
 
     // Work out the extension's real ID in this profile. Prefer the ID
     // derived from the manifest key; otherwise ask Chrome's profile data
     // (it registers unpacked extensions a moment after launch).
-    let extensionId = extension.extensionId || PIA_EXTENSION_ID;
-    if (!extension.extensionId) {
+    let extensionId = loadedId || extension.extensionId || PIA_EXTENSION_ID;
+    if (!loadedId && !extension.extensionId) {
       for (let i = 0; i < 10; i++) {
         const found = discoverExtensionId(userDataDir, profile.dir, extension.dir);
         if (found) { extensionId = found; break; }
@@ -77,11 +138,10 @@ export async function runProfile({
       inputs: document.querySelectorAll("input").length,
     })).catch(() => null);
     log(`Extension page: title="${probe?.title ?? "?"}" inputs=${probe?.inputs ?? "?"} text="${(probe?.text || "").replace(/\s+/g, " ").slice(0, 80)}"`);
-    if (!probe || (probe.inputs === 0 && !probe.text.trim())) {
+    if (!probe || probe.inputs === 0 && (!probe.text.trim() || /is blocked|ERR_BLOCKED/i.test(probe.text))) {
       throw new Error(
-        "The PIA extension page is blank — the extension did not load in this profile. " +
-        "Check chrome://extensions in that Chrome window: if PIA is missing or shows an error, " +
-        "tell me what it says. Also make sure no other Chrome window had this profile open."
+        "The PIA extension page did not load (blocked/blank). " +
+        "Check chrome://extensions in that Chrome window and tell me what it shows for Private Internet Access."
       );
     }
 
