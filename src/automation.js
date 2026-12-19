@@ -241,6 +241,23 @@ async function dumpUi(page, log, label) {
     .evaluate(() => (document.body.innerText || "").replace(/\s+/g, " ").slice(0, 400))
     .catch(() => "");
   log(`${label} UI text: "${text}"`);
+  const buttons = await page
+    .evaluate(() =>
+      [...document.querySelectorAll("button, [role='button'], [role='switch'], a")]
+        .filter((e) => e.offsetParent !== null)
+        .map((e) =>
+          [
+            e.tagName.toLowerCase(),
+            (e.textContent || "").trim().slice(0, 30),
+            e.getAttribute("aria-label") || "",
+            e.getAttribute("title") || "",
+            (e.className || "").toString().slice(0, 40),
+          ].join("|")
+        )
+        .slice(0, 20)
+    )
+    .catch(() => []);
+  log(`${label} buttons: ${JSON.stringify(buttons)}`);
 }
 
 async function selectRegion(page, stagehand, location, model, log) {
@@ -248,15 +265,21 @@ async function selectRegion(page, stagehand, location, model, log) {
   log(`Selecting location: ${location}…`);
   await dumpUi(page, log, "Before region select");
 
-  // Open the region picker: click the current-region row if present.
+  // Open the region picker. The main screen shows "Current Region <name>";
+  // the whole row is clickable, so click the label and its ancestors.
   await page.evaluate(() => {
-    const els = [...document.querySelectorAll("button, a, [role='button'], div, span")];
-    const target = els.find((e) =>
-      /current region|select region|change region/i.test(e.textContent || "")
-    );
-    target?.click();
+    const els = [...document.querySelectorAll("button, a, [role='button'], div, span, li")];
+    const label = els
+      .filter((e) => /current region/i.test(e.textContent || ""))
+      .sort((a, b) => (a.textContent || "").length - (b.textContent || "").length)[0];
+    let el = label;
+    for (let i = 0; el && i < 5; i++) {
+      el.click();
+      el = el.parentElement;
+    }
   });
-  await page.waitForTimeout(1200);
+  await page.waitForTimeout(1500);
+  await dumpUi(page, log, "After region-row click");
 
   // Type into the search box if the picker has one.
   await page.evaluate((loc) => {
@@ -333,10 +356,14 @@ async function connect(page, stagehand, model, log) {
   }
 
   log("Connecting…");
+  await dumpUi(page, log, "Before connect");
   const clicked = await page.evaluate(() => {
-    const els = [...document.querySelectorAll("button, [role='switch'], [role='button'], input[type='checkbox']")];
+    const els = [...document.querySelectorAll("button, [role='switch'], [role='button'], input[type='checkbox'], a, div, span")]
+      .filter((e) => e.offsetParent !== null);
+    const hint = (e) =>
+      `${e.getAttribute("aria-label") || ""} ${e.getAttribute("title") || ""} ${e.className || ""} ${e.id || ""}`;
     const target =
-      els.find((e) => /power|connect/i.test(e.getAttribute("aria-label") || "")) ||
+      els.find((e) => /power|connect|toggle/i.test(hint(e))) ||
       els.find((e) => /^(connect|turn on)$/i.test((e.textContent || "").trim())) ||
       els.find((e) => e.getAttribute("role") === "switch");
     if (!target) return false;
