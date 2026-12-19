@@ -93,10 +93,23 @@ function renderProfiles() {
       const old = btn.textContent;
       btn.textContent = "Working…";
       addLog(`${label} started for "${profile.name}"…`);
-      const res = await fn(profile.dir);
+      let res = await fn({ profileDir: profile.dir });
+      if (!res.ok && res.code === "CHROME_RUNNING") {
+        const yes = confirm(
+          "Chrome is already open.\n\n" +
+          "To automate this profile, the app must close all Chrome windows first " +
+          "(Chrome restores your tabs/session afterwards).\n\nClose Chrome and continue?"
+        );
+        if (yes) {
+          res = await fn({ profileDir: profile.dir, closeChromeFirst: true });
+        } else {
+          addLog("Cancelled — Chrome left open.", true);
+          res = { ok: true }; // already explained; avoid duplicate error line
+        }
+      }
       btn.textContent = old;
       setupBtn.disabled = startBtn.disabled = false;
-      if (!res.ok) addLog(res.error, true);
+      // Errors are already logged by the main process.
       refresh();
     };
     setupBtn.onclick = () => run(setupBtn, window.api.setupProfile, "Setup");

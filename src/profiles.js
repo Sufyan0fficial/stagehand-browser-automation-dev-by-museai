@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 
 export function chromeUserDataDir() {
   const home = os.homedir();
@@ -99,7 +100,54 @@ function readInfoCache(userDataDir) {
 
 /** True if a Chrome instance appears to be running with this User Data dir. */
 export function isChromeRunning(userDataDir = chromeUserDataDir()) {
-  // Chrome drops a "SingletonLock" (symlink/file) in the User Data dir while
-  // running. On Windows the lock file may not exist, so this is best-effort.
-  return fs.existsSync(path.join(userDataDir, "SingletonLock"));
+  // Ask the OS directly — the SingletonLock file is unreliable on Windows.
+  try {
+    if (process.platform === "win32") {
+      const out = execFileSync(
+        "tasklist",
+        ["/FI", "IMAGENAME eq chrome.exe", "/NH"],
+        { encoding: "utf8", windowsHide: true }
+      );
+      return /chrome\.exe/i.test(out);
+    }
+    execFileSync("pgrep", ["-f", "Google Chrome|chrome|chromium"], {
+      stdio: "ignore",
+    });
+    return true;
+  } catch {
+    return fs.existsSync(path.join(userDataDir, "SingletonLock"));
+  }
+}
+
+/**
+ * Close all Chrome windows. Needed before automation: if Chrome is already
+ * running with the same User Data dir, a new launch just forwards to that
+ * instance (opens a blank tab) and exits, so Stagehand can't attach.
+ * Graceful close first (lets Chrome save session), force-kill as fallback.
+ */
+export async function closeChrome(log = () => {}) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  if (!isChromeRunning()) return true;
+  log("Closing Chrome so the profile can be launched under automation…");
+  try {
+    if (process.platform === "win32") {
+      execFileSync("taskkill", ["/IM", "chrome.exe"], { windowsHide: true });
+    } else {
+      execFileSync("pkill", ["-f", "Google Chrome|chrome|chromium"]);
+    }
+  } catch {}
+  for (let i = 0; i < 10 && isChromeRunning(); i++) await sleep(500);
+  if (isChromeRunning()) {
+    try {
+      if (process.platform === "win32") {
+        execFileSync("taskkill", ["/IM", "chrome.exe", "/F"], { windowsHide: true });
+      } else {
+        execFileSync("pkill", ["-9", "-f", "Google Chrome|chrome|chromium"]);
+      }
+    } catch {}
+    for (let i = 0; i < 10 && isChromeRunning(); i++) await sleep(500);
+  }
+  const closed = !isChromeRunning();
+  log(closed ? "Chrome closed." : "Chrome is still running — close it manually and retry.");
+  return closed;
 }

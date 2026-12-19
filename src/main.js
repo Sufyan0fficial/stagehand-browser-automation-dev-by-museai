@@ -6,6 +6,7 @@ import {
   chromeExecutable,
   listChromeProfiles,
   isChromeRunning,
+  closeChrome,
 } from "./profiles.js";
 import { ensurePiaExtension, PIA_LOCATIONS } from "./pia.js";
 import { runProfile } from "./automation.js";
@@ -86,7 +87,7 @@ ipcMain.handle("save-llm", (_e, { model, apiKey }) => {
 // extension download happens first (Start reuses it). Both: launch the
 // profile with PIA loaded -> log in -> select location -> connect ->
 // verify IP -> leave Chrome open.
-async function handleRun(profileDir, mode) {
+async function handleRun(profileDir, mode, closeChromeFirst = false) {
   if (running.has(profileDir)) {
     return { ok: false, error: "This profile is already being processed." };
   }
@@ -99,7 +100,17 @@ async function handleRun(profileDir, mode) {
     if (!profile) throw new Error(`Profile "${profileDir}" not found.`);
 
     if (isChromeRunning(userDataDir)) {
-      log("Note: Chrome seems to be running. If this profile is already open, close that window first.");
+      if (!closeChromeFirst) {
+        return {
+          ok: false,
+          code: "CHROME_RUNNING",
+          error:
+            "Chrome is already open. Automation needs to launch the profile itself — " +
+            "close all Chrome windows first (your tabs/session are restored by Chrome).",
+        };
+      }
+      const closed = await closeChrome(log);
+      if (!closed) throw new Error("Could not close Chrome. Close it manually and retry.");
     }
 
     const extension = await ensurePiaExtension(app.getPath("userData"), log);
@@ -131,5 +142,9 @@ async function handleRun(profileDir, mode) {
   }
 }
 
-ipcMain.handle("setup-profile", (_e, profileDir) => handleRun(profileDir, "setup"));
-ipcMain.handle("start-profile", (_e, profileDir) => handleRun(profileDir, "start"));
+ipcMain.handle("setup-profile", (_e, arg) =>
+  handleRun(arg?.profileDir ?? arg, "setup", !!arg?.closeChromeFirst)
+);
+ipcMain.handle("start-profile", (_e, arg) =>
+  handleRun(arg?.profileDir ?? arg, "start", !!arg?.closeChromeFirst)
+);

@@ -5,7 +5,7 @@ contextBridge.exposeInMainWorld("api", {
   saveCredentials: (data) => ipcRenderer.invoke("save-credentials", data),
   saveLocation: (data) => ipcRenderer.invoke("save-location", data),
   saveLlm: (data) => ipcRenderer.invoke("save-llm", data),
-  setupProfile: (dir) => ipcRenderer.invoke("setup-profile", dir),
-  startProfile: (dir) => ipcRenderer.invoke("start-profile", dir),
+  setupProfile: (data) => ipcRenderer.invoke("setup-profile", data),
+  startProfile: (data) => ipcRenderer.invoke("start-profile", data),
   onLog: (cb) => ipcRenderer.on("log", (_e, payload) => cb(payload)),
 });
