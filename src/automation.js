@@ -6,7 +6,7 @@
 // If the user configured an LLM API key in Settings, Stagehand's act()
 // is used as a fallback when a step can't find its element.
 import { localBrowser, Stagehand } from "@browserbasehq/stagehand";
-import { PIA_EXTENSION_ID } from "./pia.js";
+import { PIA_EXTENSION_ID, discoverExtensionId } from "./pia.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -31,6 +31,7 @@ export async function runProfile({
       `--load-extension=${extension.dir}`,
       // Branded Chrome 137+ ignores --load-extension unless this is set.
       "--disable-features=DisableLoadExtensionCommandLineSwitch",
+      "--enable-unsafe-extension-debugging",
       "--no-first-run",
       "--no-default-browser-check",
     ],
@@ -43,10 +44,41 @@ export async function runProfile({
       ...(model?.apiKey ? { model } : {}),
     });
 
-    const popupUrl = `chrome-extension://${PIA_EXTENSION_ID}/${extension.popupPath}`;
-    log(`Opening PIA extension (v${extension.version})…`);
-    const page = await browser.context.newPage(popupUrl);
-    await page.waitForTimeout(2500);
+    // Work out the extension's real ID in this profile. Prefer the ID
+    // derived from the manifest key; otherwise ask Chrome's profile data
+    // (it registers unpacked extensions a moment after launch).
+    let extensionId = extension.extensionId || PIA_EXTENSION_ID;
+    if (!extension.extensionId) {
+      for (let i = 0; i < 10; i++) {
+        const found = discoverExtensionId(userDataDir, profile.dir, extension.dir);
+        if (found) { extensionId = found; break; }
+        await sleep(1000);
+      }
+    }
+    log(`PIA extension ID: ${extensionId}`);
+
+    const popupUrl = `chrome-extension://${extensionId}/${extension.popupPath}`;
+    log(`Opening PIA extension (v${extension.version}): ${popupUrl}`);
+    const page = await browser.context.newPage();
+    await page.goto(popupUrl).catch((e) => log(`Popup navigation note: ${e.message}`));
+    await page.waitForTimeout(3000);
+
+    // Verify the extension UI actually rendered; a blank page means the
+    // extension did not load in this profile.
+    const probe = await page.evaluate(() => ({
+      url: location.href,
+      title: document.title,
+      text: (document.body?.innerText || "").slice(0, 200),
+      inputs: document.querySelectorAll("input").length,
+    })).catch(() => null);
+    log(`Extension page: title="${probe?.title ?? "?"}" inputs=${probe?.inputs ?? "?"} text="${(probe?.text || "").replace(/\s+/g, " ").slice(0, 80)}"`);
+    if (!probe || (probe.inputs === 0 && !probe.text.trim())) {
+      throw new Error(
+        "The PIA extension page is blank — the extension did not load in this profile. " +
+        "Check chrome://extensions in that Chrome window: if PIA is missing or shows an error, " +
+        "tell me what it says. Also make sure no other Chrome window had this profile open."
+      );
+    }
 
     await loginIfNeeded(page, stagehand, credentials, model, log);
     await selectRegion(page, stagehand, location, model, log);
@@ -182,17 +214,29 @@ async function selectRegion(page, stagehand, location, model, log) {
 }
 
 async function clickRegionByText(page, location) {
-  return page.evaluate((loc) => {
-    const norm = (s) => (s || "").trim().toLowerCase().replace(/\s+/g, " ");
-    const want = norm(loc);
-    const els = [...document.querySelectorAll("button, a, li, [role='option'], [role='button'], div, span")]
-      .filter((e) => e.offsetParent !== null && norm(e.textContent).includes(want))
-      // Prefer the element with the shortest text = the actual list row.
-      .sort((a, b) => norm(a.textContent).length - norm(b.textContent).length);
-    if (!els.length) return false;
-    els[0].click();
-    return true;
-  }, location);
+  // Try the full label first, then the distinctive part
+  // ("Germany - Frankfurt" -> "Frankfurt", "India (Mumbai)" -> "Mumbai").
+  const candidates = [
+    location,
+    location.split(" - ").pop(),
+    location.match(/\(([^)]+)\)/)?.[1],
+    location.split(" - ")[0],
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    const clicked = await page.evaluate((loc) => {
+      const norm = (s) => (s || "").trim().toLowerCase().replace(/\s+/g, " ");
+      const want = norm(loc);
+      const els = [...document.querySelectorAll("button, a, li, [role='option'], [role='button'], div, span")]
+        .filter((e) => e.offsetParent !== null && norm(e.textContent).includes(want))
+        // Prefer the element with the shortest text = the actual list row.
+        .sort((a, b) => norm(a.textContent).length - norm(b.textContent).length);
+      if (!els.length) return false;
+      els[0].click();
+      return true;
+    }, candidate);
+    if (clicked) return true;
+  }
+  return false;
 }
 
 // -------------------------------------------------------------- connect ---

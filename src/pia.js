@@ -2,6 +2,7 @@
 // update service, unpack it, and read its manifest (popup path etc.).
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import AdmZip from "adm-zip";
 
 export const PIA_EXTENSION_ID = "jplnlifepflhkbkgonidnobkakhmpnmh";
@@ -38,7 +39,47 @@ export async function ensurePiaExtension(baseDir, log = () => {}) {
     manifest.action?.default_popup ||
     manifest.browser_action?.default_popup ||
     "popup.html";
-  return { dir, manifest, popupPath, version: manifest.version || "?" };
+  return {
+    dir,
+    manifest,
+    popupPath,
+    version: manifest.version || "?",
+    // If the manifest carries a "key", the extension ID is fixed and
+    // derived from it; otherwise Chrome assigns one from the folder path.
+    extensionId: manifest.key ? idFromManifestKey(manifest.key) : null,
+  };
+}
+
+/** Chrome extension ID = first 16 bytes of SHA-256(public key), hex mapped to a-p. */
+export function idFromManifestKey(keyBase64) {
+  const der = Buffer.from(keyBase64, "base64");
+  const hash = crypto.createHash("sha256").update(der).digest();
+  return [...hash.subarray(0, 16)]
+    .map((b) => String.fromCharCode(97 + (b >> 4)) + String.fromCharCode(97 + (b & 15)))
+    .join("");
+}
+
+/**
+ * Find the ID Chrome assigned to our unpacked extension by scanning the
+ * profile's "Secure Preferences" for an entry whose path matches.
+ */
+export function discoverExtensionId(userDataDir, profileDir, extensionDir) {
+  for (const file of ["Secure Preferences", "Preferences"]) {
+    try {
+      const raw = fs.readFileSync(path.join(userDataDir, profileDir, file), "utf8");
+      const settings = JSON.parse(raw)?.extensions?.settings || {};
+      for (const [id, entry] of Object.entries(settings)) {
+        if (
+          entry?.path &&
+          path.resolve(entry.path).toLowerCase() ===
+            path.resolve(extensionDir).toLowerCase()
+        ) {
+          return id;
+        }
+      }
+    } catch {}
+  }
+  return null;
 }
 
 /** Strip the CRX2/CRX3 header, returning the embedded ZIP buffer. */
@@ -60,19 +101,26 @@ export function crxToZip(buf) {
   throw new Error(`Unsupported CRX version: ${version}`);
 }
 
-/** Common PIA regions, offered as suggestions; free text is allowed too. */
+/**
+ * Locations actually available in the PIA browser extension
+ * (per PIA's support article "How Do Your Browser Extensions Work?").
+ * Labels use the city/country wording the extension shows.
+ */
 export const PIA_LOCATIONS = [
-  "US East", "US West", "US California", "US Texas", "US Florida",
-  "US Chicago", "US New York", "US Seattle", "US Las Vegas", "US Atlanta",
-  "US Denver", "US Houston", "US Washington DC",
-  "UK London", "UK Manchester", "UK Southampton",
-  "Germany Berlin", "Germany Frankfurt",
-  "Netherlands", "France", "Switzerland", "Sweden", "Norway", "Denmark",
-  "Spain", "Italy", "Belgium", "Austria", "Poland", "Czech Republic",
-  "Ireland", "Finland", "Romania",
-  "Canada Toronto", "Canada Vancouver", "Canada Montreal",
-  "Australia Sydney", "Australia Melbourne", "Australia Perth",
-  "Japan", "Singapore", "Hong Kong", "South Korea", "India",
-  "Brazil", "Mexico", "South Africa", "Israel", "Turkey", "UAE",
-  "New Zealand",
+  // United States
+  "US West", "Silicon Valley", "Los Angeles", "Seattle", "Las Vegas",
+  "Denver", "Texas", "Houston", "Chicago", "Miami", "Atlanta",
+  "Washington, D.C.", "New York", "Trenton",
+  // United Kingdom
+  "London", "Manchester", "Southampton",
+  // Europe
+  "Germany - Frankfurt", "Germany - Berlin", "Netherlands (Amsterdam)",
+  "France", "Italy (Milan)", "Spain (Madrid)", "Belgium", "Austria",
+  "Switzerland", "Luxembourg", "Ireland", "Denmark", "Norway",
+  "Sweden (Stockholm)", "Finland (Helsinki)", "Poland", "Czech Republic",
+  "Hungary", "Romania",
+  // Rest of world
+  "Canada (Montreal)", "Singapore", "India (Mumbai)", "Japan (Tokyo)",
+  "Australia - Sydney", "Australia - Melbourne", "New Zealand",
+  "Israel", "United Arab Emirates",
 ];

@@ -48,4 +48,16 @@ button:disabled { opacity: 0.5; cursor: wait; }
   max-height: 220px; overflow-y: auto; white-space: pre-wrap; color: #b9c4da;
 }
 #log .err { color: #f87171; }
+#profile-search { margin-top: 4px; }
+.combo { position: relative; }
+.combo .dropdown {
+  position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 50;
+  background: #1c2740; border: 1px solid #33415f; border-radius: 8px;
+  max-height: 240px; overflow-y: auto; box-shadow: 0 10px 30px rgba(0,0,0,.45);
+  display: none;
+}
+.combo .dropdown.open { display: block; }
+.combo .option { padding: 8px 11px; cursor: pointer; font-size: 14px; color: #e8ecf4; }
+.combo .option:hover, .combo .option.active { background: #2f6bff; }
+.combo .option mark { background: transparent; color: #ffd166; font-weight: 700; }
 .empty { color: #93a0b8; padding: 8px 0; }
