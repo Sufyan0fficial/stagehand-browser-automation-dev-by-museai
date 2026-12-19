@@ -1,0 +1,51 @@
+* { box-sizing: border-box; }
+body {
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  margin: 0; padding: 20px; background: #0f1420; color: #e8ecf4;
+}
+header h1 { margin: 0 0 4px; font-size: 22px; }
+.sub { margin: 0 0 16px; color: #93a0b8; }
+.card {
+  background: #171e2e; border: 1px solid #26314a; border-radius: 12px;
+  padding: 16px; margin-bottom: 16px;
+}
+.card h2 { margin: 0 0 12px; font-size: 16px; }
+details.card summary { cursor: pointer; font-weight: 600; }
+.row { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
+.space-between { justify-content: space-between; align-items: center; }
+label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: #aeb9cf; flex: 1; min-width: 180px; }
+input {
+  background: #0f1420; border: 1px solid #33415f; border-radius: 8px;
+  color: #e8ecf4; padding: 9px 11px; font-size: 14px; width: 100%;
+}
+input:focus { outline: none; border-color: #4f7cff; }
+button {
+  background: #232f4a; color: #e8ecf4; border: 1px solid #33415f;
+  border-radius: 8px; padding: 9px 16px; font-size: 14px; cursor: pointer;
+}
+button:hover:not(:disabled) { background: #2b3a5c; }
+button.primary { background: #2f6bff; border-color: #2f6bff; }
+button.primary:hover:not(:disabled) { background: #3d78ff; }
+button:disabled { opacity: 0.5; cursor: wait; }
+.hint { color: #7e8ca6; font-size: 12.5px; margin: 10px 0 0; }
+.profile {
+  display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+  padding: 12px 0; border-top: 1px solid #26314a;
+}
+.profile:first-of-type { border-top: none; }
+.avatar {
+  width: 40px; height: 40px; border-radius: 50%; flex: none;
+  background: #2f6bff; display: flex; align-items: center; justify-content: center;
+  font-weight: 700; font-size: 17px;
+}
+.profile .meta { flex: 1; min-width: 170px; }
+.profile .name { font-weight: 600; }
+.profile .email, .profile .status { color: #93a0b8; font-size: 12.5px; }
+.profile .status.ok { color: #4ade80; }
+.profile label { flex: 0 1 220px; min-width: 160px; }
+#log {
+  font-family: Consolas, "SF Mono", monospace; font-size: 12.5px;
+  max-height: 220px; overflow-y: auto; white-space: pre-wrap; color: #b9c4da;
+}
+#log .err { color: #f87171; }
+.empty { color: #93a0b8; padding: 8px 0; }

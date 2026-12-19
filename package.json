@@ -1,0 +1,41 @@
+{
+  "name": "pia-profile-manager",
+  "version": "1.0.0",
+  "description": "List Chrome profiles, install + log in the PIA VPN extension in each profile with Stagehand, connect to a per-profile location and verify the public IP.",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder",
+    "test": "node --test"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@browserbasehq/stagehand": "^4.5.0",
+    "adm-zip": "^0.6.1",
+    "zod": "^4.6.7"
+  },
+  "type": "module",
+  "build": {
+    "appId": "com.piaprofilemanager.app",
+    "productName": "PIA Profile Manager",
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": "nsis"
+    },
+    "mac": {
+      "target": "dmg"
+    },
+    "linux": {
+      "target": "AppImage"
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  }
+}

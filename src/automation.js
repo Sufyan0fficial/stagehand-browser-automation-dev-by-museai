@@ -1,0 +1,269 @@
+// Browser automation with Stagehand (v4): launches the user's real Chrome
+// with a chosen profile + the PIA extension loaded, logs in, connects to
+// the chosen location, and verifies the public IP.
+//
+// Deterministic DOM steps are used first (fast, free, no API key needed).
+// If the user configured an LLM API key in Settings, Stagehand's act()
+// is used as a fallback when a step can't find its element.
+import { localBrowser, Stagehand } from "@browserbasehq/stagehand";
+import { PIA_EXTENSION_ID } from "./pia.js";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export async function runProfile({
+  profile, // { dir, name }
+  userDataDir,
+  chromeExe,
+  extension, // { dir, popupPath, version }
+  credentials, // { username, password }
+  location,
+  model, // optional { modelName, apiKey }
+  log = () => {},
+}) {
+  log(`Launching Chrome profile "${profile.name}" (${profile.dir})…`);
+  const browser = await localBrowser.launch({
+    headless: false,
+    executablePath: chromeExe || undefined,
+    userDataDir,
+    preserveUserDataDir: true,
+    args: [
+      `--profile-directory=${profile.dir}`,
+      `--load-extension=${extension.dir}`,
+      // Branded Chrome 137+ ignores --load-extension unless this is set.
+      "--disable-features=DisableLoadExtensionCommandLineSwitch",
+      "--no-first-run",
+      "--no-default-browser-check",
+    ],
+  });
+
+  let stagehand = null;
+  try {
+    stagehand = await Stagehand.create({
+      browser,
+      ...(model?.apiKey ? { model } : {}),
+    });
+
+    const popupUrl = `chrome-extension://${PIA_EXTENSION_ID}/${extension.popupPath}`;
+    log(`Opening PIA extension (v${extension.version})…`);
+    const page = await browser.context.newPage(popupUrl);
+    await page.waitForTimeout(2500);
+
+    await loginIfNeeded(page, stagehand, credentials, model, log);
+    await selectRegion(page, stagehand, location, model, log);
+    await connect(page, stagehand, model, log);
+
+    log("Waiting for the VPN connection to settle…");
+    await sleep(6000);
+
+    const ipInfo = await verifyIp(browser, log);
+    log(
+      `Verified public IP: ${ipInfo.ip} — ${ipInfo.city || "?"}, ` +
+        `${ipInfo.country || "?"}`
+    );
+    return { ok: true, ...ipInfo };
+  } finally {
+    // Leave Chrome open for the user; only detach the automation.
+    try { await stagehand?.close(); } catch {}
+    try { await browser.disconnect(); } catch {}
+  }
+}
+
+// ---------------------------------------------------------------- login ---
+async function loginIfNeeded(page, stagehand, credentials, model, log) {
+  const hasPassword = await page
+    .waitForSelector('input[type="password"]', { timeout: 8000 })
+    .catch(() => false);
+
+  if (!hasPassword) {
+    log("Already logged in to PIA.");
+    return;
+  }
+  if (!credentials?.username || !credentials?.password) {
+    throw new Error("PIA username/password are empty. Fill them in at the top first.");
+  }
+
+  log("Logging in to PIA…");
+  const filled = await page.evaluate(({ username, password }) => {
+    const setValue = (el, value) => {
+      const proto = Object.getPrototypeOf(el);
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      setter ? setter.call(el, value) : (el.value = value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+    const inputs = [...document.querySelectorAll("input")].filter(
+      (i) => i.offsetParent !== null
+    );
+    const pw = inputs.find((i) => i.type === "password");
+    const user =
+      inputs.find((i) => ["text", "email", ""].includes(i.type) && i !== pw) ||
+      inputs.find((i) => i !== pw);
+    if (!pw || !user) return false;
+    user.focus(); setValue(user, username);
+    pw.focus(); setValue(pw, password);
+    return true;
+  }, credentials);
+
+  if (!filled && model?.apiKey) {
+    await stagehand.act(
+      `Fill the username field with "${credentials.username}" and the password field with the provided password, using variables`,
+      { page, variables: { password: credentials.password } }
+    ).catch(() => {});
+  }
+
+  await clickByText(page, /^(log ?in|sign ?in)$/i) ||
+    (await page.evaluate(() => {
+      document.querySelector('button[type="submit"], input[type="submit"]')?.click();
+    }));
+
+  // Wait for the password field to disappear = logged in.
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    const stillThere = await page.evaluate(
+      () => !!document.querySelector('input[type="password"]')
+    );
+    if (!stillThere) {
+      log("PIA login successful.");
+      await page.waitForTimeout(1500);
+      return;
+    }
+    await sleep(1000);
+  }
+  const errText = await page.evaluate(() => document.body.innerText.slice(0, 300));
+  throw new Error(`PIA login did not complete. Extension says: ${errText.replace(/\s+/g, " ")}`);
+}
+
+// --------------------------------------------------------------- region ---
+async function selectRegion(page, stagehand, location, model, log) {
+  if (!location) return;
+  log(`Selecting location: ${location}…`);
+
+  // Open the region picker: click the current-region row if present.
+  await page.evaluate(() => {
+    const els = [...document.querySelectorAll("button, a, [role='button'], div, span")];
+    const target = els.find((e) =>
+      /current region|select region|change region/i.test(e.textContent || "")
+    );
+    target?.click();
+  });
+  await page.waitForTimeout(1200);
+
+  // Type into the search box if the picker has one.
+  await page.evaluate((loc) => {
+    const search = [...document.querySelectorAll("input")].find(
+      (i) => i.offsetParent !== null && i.type !== "password"
+    );
+    if (!search) return;
+    const setter = Object.getOwnPropertyDescriptor(
+      Object.getPrototypeOf(search), "value"
+    )?.set;
+    setter ? setter.call(search, loc) : (search.value = loc);
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    search.dispatchEvent(new Event("change", { bubbles: true }));
+  }, location);
+  await page.waitForTimeout(1200);
+
+  const clicked = await clickRegionByText(page, location);
+  if (clicked) {
+    log(`Location set to ${location}.`);
+    await page.waitForTimeout(1500);
+    return;
+  }
+  if (model?.apiKey) {
+    log("Region not found by text — trying Stagehand act()…");
+    await stagehand.act(
+      `In the PIA extension, open the region/location list and select "${location}"`,
+      { page }
+    );
+    await page.waitForTimeout(1500);
+    return;
+  }
+  log(`Warning: could not find "${location}" in the region list; keeping current region.`);
+}
+
+async function clickRegionByText(page, location) {
+  return page.evaluate((loc) => {
+    const norm = (s) => (s || "").trim().toLowerCase().replace(/\s+/g, " ");
+    const want = norm(loc);
+    const els = [...document.querySelectorAll("button, a, li, [role='option'], [role='button'], div, span")]
+      .filter((e) => e.offsetParent !== null && norm(e.textContent).includes(want))
+      // Prefer the element with the shortest text = the actual list row.
+      .sort((a, b) => norm(a.textContent).length - norm(b.textContent).length);
+    if (!els.length) return false;
+    els[0].click();
+    return true;
+  }, location);
+}
+
+// -------------------------------------------------------------- connect ---
+async function connect(page, stagehand, model, log) {
+  const state = await page.evaluate(() => {
+    const text = document.body.innerText || "";
+    return {
+      connected: /\bconnected\b/i.test(text) && !/not connected|disconnected/i.test(text),
+      text: text.slice(0, 200),
+    };
+  });
+  if (state.connected) {
+    log("PIA already connected.");
+    return;
+  }
+
+  log("Connecting…");
+  const clicked = await page.evaluate(() => {
+    const els = [...document.querySelectorAll("button, [role='switch'], [role='button'], input[type='checkbox']")];
+    const target =
+      els.find((e) => /power|connect/i.test(e.getAttribute("aria-label") || "")) ||
+      els.find((e) => /^(connect|turn on)$/i.test((e.textContent || "").trim())) ||
+      els.find((e) => e.getAttribute("role") === "switch");
+    if (!target) return false;
+    target.click();
+    return true;
+  });
+
+  if (!clicked && model?.apiKey) {
+    await stagehand.act(
+      "Click the power/connect button in the PIA extension to turn the VPN on",
+      { page }
+    ).catch(() => {});
+  } else if (!clicked) {
+    log("Warning: connect button not found; check the extension window.");
+  }
+}
+
+// ------------------------------------------------------------------ IP ----
+async function verifyIp(browser, log) {
+  log("Verifying public IP…");
+  const page = await browser.context.newPage("https://ipapi.co/json/");
+  try {
+    await page.waitForTimeout(3000);
+    const text = await page.evaluate(() => document.body.innerText);
+    const data = JSON.parse(text);
+    return {
+      ip: data.ip,
+      city: data.city,
+      region: data.region,
+      country: data.country_name,
+      org: data.org,
+    };
+  } catch {
+    // Fallback: ipify (IP only).
+    await page.goto("https://api.ipify.org?format=json");
+    await page.waitForTimeout(2000);
+    const text = await page.evaluate(() => document.body.innerText);
+    return { ip: JSON.parse(text).ip, city: "", country: "" };
+  }
+}
+
+// -------------------------------------------------------------- helpers ---
+async function clickByText(page, regex) {
+  return page.evaluate((src) => {
+    const re = new RegExp(src, "i");
+    const el = [...document.querySelectorAll("button, a, [role='button']")].find(
+      (e) => re.test((e.textContent || "").trim())
+    );
+    if (!el) return false;
+    el.click();
+    return true;
+  }, regex.source);
+}

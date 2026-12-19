@@ -1,0 +1,47 @@
+import { test } from "node:test";
+import assert from "node:assert";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import AdmZip from "adm-zip";
+import { listChromeProfiles } from "../src/profiles.js";
+import { crxToZip } from "../src/pia.js";
+
+test("listChromeProfiles reads Local State and sorts Default first", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chrome-ud-"));
+  for (const d of ["Default", "Profile 1", "Profile 2", "Guest Profile"]) {
+    fs.mkdirSync(path.join(dir, d));
+  }
+  fs.writeFileSync(
+    path.join(dir, "Local State"),
+    JSON.stringify({
+      profile: {
+        info_cache: {
+          "Profile 2": { name: "Work", user_name: "work@example.com" },
+          Default: { name: "Person 1", user_name: "me@example.com" },
+          "Profile 1": { name: "Shop", user_name: "" },
+        },
+      },
+    })
+  );
+
+  const profiles = listChromeProfiles(dir);
+  assert.deepEqual(profiles.map((p) => p.dir), ["Default", "Profile 1", "Profile 2"]);
+  assert.equal(profiles[0].name, "Person 1");
+  assert.equal(profiles[2].email, "work@example.com");
+});
+
+test("crxToZip strips the CRX3 header", () => {
+  const zip = new AdmZip();
+  zip.addFile("manifest.json", Buffer.from('{"name":"PIA"}'));
+  const zipBuf = zip.toBuffer();
+
+  const header = Buffer.alloc(12 + 10);
+  header.write("Cr24", 0, "ascii");
+  header.writeUInt32LE(3, 4); // version
+  header.writeUInt32LE(10, 8); // header length
+  const crx = Buffer.concat([header, zipBuf]);
+
+  const out = new AdmZip(crxToZip(crx));
+  assert.equal(out.readAsText("manifest.json"), '{"name":"PIA"}');
+});

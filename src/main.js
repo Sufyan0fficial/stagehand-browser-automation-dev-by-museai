@@ -1,0 +1,135 @@
+import { app, BrowserWindow, ipcMain } from "electron";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  chromeUserDataDir,
+  chromeExecutable,
+  listChromeProfiles,
+  isChromeRunning,
+} from "./profiles.js";
+import { ensurePiaExtension, PIA_LOCATIONS } from "./pia.js";
+import { runProfile } from "./automation.js";
+import {
+  loadSettings,
+  saveSettings,
+  encryptSecret,
+  decryptSecret,
+} from "./store.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+let win = null;
+const running = new Set(); // profile dirs currently being automated
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 980,
+    height: 760,
+    title: "PIA Profile Manager",
+    webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  win.loadFile(path.join(__dirname, "renderer", "index.html"));
+}
+
+app.whenReady().then(createWindow);
+app.on("window-all-closed", () => app.quit());
+
+function sendLog(profileDir, message) {
+  win?.webContents.send("log", { profileDir, message, at: Date.now() });
+}
+
+ipcMain.handle("get-state", () => {
+  const settings = loadSettings();
+  const userDataDir = chromeUserDataDir();
+  return {
+    userDataDir,
+    chromeExe: chromeExecutable(),
+    chromeRunning: isChromeRunning(userDataDir),
+    profiles: listChromeProfiles(userDataDir),
+    locations: PIA_LOCATIONS,
+    piaUsername: settings.piaUsername,
+    hasPassword: !!settings.piaPasswordEnc,
+    profileLocations: settings.locations,
+    statuses: settings.statuses,
+    llmModel: settings.llmModel,
+    hasLlmKey: !!settings.llmApiKeyEnc,
+  };
+});
+
+ipcMain.handle("save-credentials", (_e, { username, password }) => {
+  const settings = loadSettings();
+  settings.piaUsername = username?.trim() || "";
+  if (password) settings.piaPasswordEnc = encryptSecret(password);
+  saveSettings(settings);
+  return { ok: true };
+});
+
+ipcMain.handle("save-location", (_e, { profileDir, location }) => {
+  const settings = loadSettings();
+  settings.locations[profileDir] = location;
+  saveSettings(settings);
+  return { ok: true };
+});
+
+ipcMain.handle("save-llm", (_e, { model, apiKey }) => {
+  const settings = loadSettings();
+  if (model) settings.llmModel = model.trim();
+  if (apiKey) settings.llmApiKeyEnc = encryptSecret(apiKey.trim());
+  saveSettings(settings);
+  return { ok: true };
+});
+
+// Setup and Start share the same flow; Setup additionally guarantees the
+// extension download happens first (Start reuses it). Both: launch the
+// profile with PIA loaded -> log in -> select location -> connect ->
+// verify IP -> leave Chrome open.
+async function handleRun(profileDir, mode) {
+  if (running.has(profileDir)) {
+    return { ok: false, error: "This profile is already being processed." };
+  }
+  running.add(profileDir);
+  const log = (msg) => sendLog(profileDir, msg);
+  try {
+    const settings = loadSettings();
+    const userDataDir = chromeUserDataDir();
+    const profile = listChromeProfiles(userDataDir).find((p) => p.dir === profileDir);
+    if (!profile) throw new Error(`Profile "${profileDir}" not found.`);
+
+    if (isChromeRunning(userDataDir)) {
+      log("Note: Chrome seems to be running. If this profile is already open, close that window first.");
+    }
+
+    const extension = await ensurePiaExtension(app.getPath("userData"), log);
+    const llmKey = decryptSecret(settings.llmApiKeyEnc);
+
+    const result = await runProfile({
+      profile,
+      userDataDir,
+      chromeExe: chromeExecutable(),
+      extension,
+      credentials: {
+        username: settings.piaUsername,
+        password: decryptSecret(settings.piaPasswordEnc),
+      },
+      location: settings.locations[profileDir] || "",
+      model: llmKey ? { modelName: settings.llmModel, apiKey: llmKey } : null,
+      log,
+    });
+
+    settings.statuses[profileDir] = { ...result, at: new Date().toISOString() };
+    saveSettings(settings);
+    log(`${mode === "setup" ? "Setup" : "Start"} complete for "${profile.name}".`);
+    return { ok: true, result };
+  } catch (err) {
+    log(`Error: ${err.message}`);
+    return { ok: false, error: err.message };
+  } finally {
+    running.delete(profileDir);
+  }
+}
+
+ipcMain.handle("setup-profile", (_e, profileDir) => handleRun(profileDir, "setup"));
+ipcMain.handle("start-profile", (_e, profileDir) => handleRun(profileDir, "start"));

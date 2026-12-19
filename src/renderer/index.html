@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+  <title>PIA Profile Manager</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header>
+    <h1>PIA Profile Manager</h1>
+    <p class="sub">Chrome profiles + Private Internet Access, automated with Stagehand.</p>
+  </header>
+
+  <section class="card" id="creds-card">
+    <h2>PIA account</h2>
+    <div class="row">
+      <label>Username
+        <input id="pia-username" type="text" placeholder="p1234567 or your email" autocomplete="off" />
+      </label>
+      <label>Password
+        <input id="pia-password" type="password" placeholder="••••••••" autocomplete="off" />
+      </label>
+      <button id="save-creds" class="primary">Save</button>
+    </div>
+    <p class="hint" id="creds-hint">Stored encrypted on this computer only (OS keychain).</p>
+  </section>
+
+  <section class="card">
+    <div class="row space-between">
+      <h2>Chrome profiles</h2>
+      <button id="refresh">↻ Refresh</button>
+    </div>
+    <p class="hint" id="chrome-info"></p>
+    <div id="profiles"></div>
+  </section>
+
+  <details class="card">
+    <summary>Advanced: Stagehand AI fallback (optional)</summary>
+    <p class="hint">
+      The app works without this. If you add an LLM API key, Stagehand's
+      <code>act()</code> is used as a fallback when the PIA extension UI
+      changes and a button can't be found automatically.
+    </p>
+    <div class="row">
+      <label>Model
+        <input id="llm-model" type="text" placeholder="openai/gpt-5.4-mini" />
+      </label>
+      <label>API key
+        <input id="llm-key" type="password" placeholder="sk-…" autocomplete="off" />
+      </label>
+      <button id="save-llm" class="primary">Save</button>
+    </div>
+  </details>
+
+  <section class="card">
+    <h2>Log</h2>
+    <div id="log"></div>
+  </section>
+
+  <datalist id="pia-locations"></datalist>
+  <script src="renderer.js"></script>
+</body>
+</html>
