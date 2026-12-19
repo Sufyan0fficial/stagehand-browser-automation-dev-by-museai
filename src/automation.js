@@ -167,9 +167,14 @@ export async function runProfile({
 
 // ---------------------------------------------------------------- login ---
 async function loginIfNeeded(page, stagehand, credentials, model, log) {
-  const hasPassword = await page
-    .waitForSelector('input[type="password"]', { timeout: 8000 })
-    .catch(() => false);
+  // Poll via evaluate (Stagehand's waitForSelector proved unreliable here).
+  let hasPassword = false;
+  for (let i = 0; i < 16 && !hasPassword; i++) {
+    hasPassword = await page
+      .evaluate(() => !!document.querySelector('input[type="password"]'))
+      .catch(() => false);
+    if (!hasPassword) await sleep(500);
+  }
 
   if (!hasPassword) {
     log("Already logged in to PIA.");
@@ -231,9 +236,17 @@ async function loginIfNeeded(page, stagehand, credentials, model, log) {
 }
 
 // --------------------------------------------------------------- region ---
+async function dumpUi(page, log, label) {
+  const text = await page
+    .evaluate(() => (document.body.innerText || "").replace(/\s+/g, " ").slice(0, 400))
+    .catch(() => "");
+  log(`${label} UI text: "${text}"`);
+}
+
 async function selectRegion(page, stagehand, location, model, log) {
   if (!location) return;
   log(`Selecting location: ${location}…`);
+  await dumpUi(page, log, "Before region select");
 
   // Open the region picker: click the current-region row if present.
   await page.evaluate(() => {
@@ -276,6 +289,7 @@ async function selectRegion(page, stagehand, location, model, log) {
     return;
   }
   log(`Warning: could not find "${location}" in the region list; keeping current region.`);
+  await dumpUi(page, log, "Region picker");
 }
 
 async function clickRegionByText(page, location) {
@@ -337,6 +351,7 @@ async function connect(page, stagehand, model, log) {
     ).catch(() => {});
   } else if (!clicked) {
     log("Warning: connect button not found; check the extension window.");
+    await dumpUi(page, log, "Connect step");
   }
 }
 

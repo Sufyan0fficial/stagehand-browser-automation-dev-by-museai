@@ -111,19 +111,40 @@ async function handleRun(profileDir, mode) {
     const extension = await ensurePiaExtension(app.getPath("userData"), log);
     const llmKey = decryptSecret(settings.llmApiKeyEnc);
 
-    const result = await runProfile({
-      profile,
-      userDataDir: launchUserDataDir,
-      chromeExe: chromeExecutable(),
-      extension,
-      credentials: {
-        username: settings.piaUsername,
-        password: decryptSecret(settings.piaPasswordEnc),
-      },
-      location: settings.locations[profileDir] || "",
-      model: llmKey ? { modelName: settings.llmModel, apiKey: llmKey } : null,
-      log,
-    });
+    let result;
+    try {
+      result = await runProfile({
+        profile,
+        userDataDir: launchUserDataDir,
+        chromeExe: chromeExecutable(),
+        extension,
+        credentials: {
+          username: settings.piaUsername,
+          password: decryptSecret(settings.piaPasswordEnc),
+        },
+        location: settings.locations[profileDir] || "",
+        model: llmKey ? { modelName: settings.llmModel, apiKey: llmKey } : null,
+        log,
+      });
+    } catch (err) {
+      // Transient launch/connect failures: retry the whole run once.
+      if (!/CDP connection closed|debugging port|timed out/i.test(err.message)) throw err;
+      log(`Transient failure (${err.message}); retrying once…`);
+      await new Promise((r) => setTimeout(r, 3000));
+      result = await runProfile({
+        profile,
+        userDataDir: launchUserDataDir,
+        chromeExe: chromeExecutable(),
+        extension,
+        credentials: {
+          username: settings.piaUsername,
+          password: decryptSecret(settings.piaPasswordEnc),
+        },
+        location: settings.locations[profileDir] || "",
+        model: llmKey ? { modelName: settings.llmModel, apiKey: llmKey } : null,
+        log,
+      });
+    }
 
     settings.statuses[profileDir] = { ...result, at: new Date().toISOString() };
     saveSettings(settings);
