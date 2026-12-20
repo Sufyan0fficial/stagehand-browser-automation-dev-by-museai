@@ -6,6 +6,8 @@
 // If the user configured an LLM API key in Settings, Stagehand's act()
 // is used as a fallback when a step can't find its element.
 import { localBrowser, Stagehand } from "@browserbasehq/stagehand";
+import fs from "node:fs";
+import path from "node:path";
 import { PIA_EXTENSION_ID, discoverExtensionId } from "./pia.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -66,24 +68,45 @@ export async function runProfile({
   log = () => {},
 }) {
   log(`Launching Chrome profile "${profile.name}" (${profile.dir})…`);
-  const browser = await localBrowser.launch({
-    headless: false,
-    executablePath: chromeExe || undefined,
-    userDataDir,
-    preserveUserDataDir: true,
-    args: [
-      `--profile-directory=${profile.dir}`,
-      `--load-extension=${extension.dir}`,
-      // Branded Chrome 137+ ignores --load-extension unless this is set.
-      "--disable-features=DisableLoadExtensionCommandLineSwitch",
-      "--enable-unsafe-extension-debugging",
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--hide-crash-restore-bubble",
-      "--disable-session-crashed-bubble",
-      "--noerrdialogs",
-    ],
-  });
+
+  // If this profile's automation Chrome is already open (previous run left
+  // it open), reconnect to it instead of launching a second copy.
+  let browser = null;
+  try {
+    const portFile = path.join(userDataDir, "DevToolsActivePort");
+    const [port] = fs.readFileSync(portFile, "utf8").trim().split("\n");
+    if (port) {
+      const cdpUrl = `http://127.0.0.1:${port.trim()}`;
+      const res = await fetch(`${cdpUrl}/json/version`, {
+        signal: AbortSignal.timeout(2000),
+      });
+      if (res.ok) {
+        log("Profile already open under automation — reconnecting to it.");
+        browser = await localBrowser.connect({ cdpUrl });
+      }
+    }
+  } catch {}
+
+  if (!browser) {
+    browser = await localBrowser.launch({
+      headless: false,
+      executablePath: chromeExe || undefined,
+      userDataDir,
+      preserveUserDataDir: true,
+      args: [
+        `--profile-directory=${profile.dir}`,
+        `--load-extension=${extension.dir}`,
+        // Branded Chrome 137+ ignores --load-extension unless this is set.
+        "--disable-features=DisableLoadExtensionCommandLineSwitch",
+        "--enable-unsafe-extension-debugging",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--hide-crash-restore-bubble",
+        "--disable-session-crashed-bubble",
+        "--noerrdialogs",
+      ],
+    });
+  }
 
   let stagehand = null;
   let succeeded = false;
@@ -191,7 +214,28 @@ export async function runProfile({
 }
 
 // ---------------------------------------------------------------- login ---
+/** Dismiss PIA first-install onboarding (GET STARTED -> SKIP) if present. */
+async function dismissOnboarding(page, log) {
+  for (let i = 0; i < 6; i++) {
+    const clicked = await page.evaluate(() => {
+      const els = [...document.querySelectorAll("button, a, [role='button']")]
+        .filter((e) => e.offsetParent !== null);
+      const target =
+        els.find((e) => /^get started$/i.test((e.textContent || "").trim())) ||
+        els.find((e) => /^skip$/i.test((e.textContent || "").trim()));
+      if (!target) return null;
+      const label = target.textContent.trim();
+      target.click();
+      return label;
+    }).catch(() => null);
+    if (!clicked) return;
+    log(`Dismissed PIA onboarding step ("${clicked}").`);
+    await page.waitForTimeout(1200);
+  }
+}
+
 async function loginIfNeeded(page, stagehand, credentials, model, log) {
+  await dismissOnboarding(page, log);
   // Poll via evaluate (Stagehand's waitForSelector proved unreliable here).
   let hasPassword = false;
   for (let i = 0; i < 16 && !hasPassword; i++) {
@@ -252,6 +296,7 @@ async function loginIfNeeded(page, stagehand, credentials, model, log) {
     if (!stillThere) {
       log("PIA login successful.");
       await page.waitForTimeout(1500);
+      await dismissOnboarding(page, log);
       return;
     }
     await sleep(1000);
