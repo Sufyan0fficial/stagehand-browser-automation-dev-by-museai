@@ -124,6 +124,7 @@ async function handleRun(profileDir, mode) {
         },
         location: settings.locations[profileDir] || "",
         model: llmKey ? { modelName: settings.llmModel, apiKey: llmKey } : null,
+        savedCdpUrl: settings.statuses[profileDir]?.cdpUrl,
         log,
       });
     } catch (err) {
@@ -142,6 +143,7 @@ async function handleRun(profileDir, mode) {
         },
         location: settings.locations[profileDir] || "",
         model: llmKey ? { modelName: settings.llmModel, apiKey: llmKey } : null,
+        savedCdpUrl: settings.statuses[profileDir]?.cdpUrl,
         log,
       });
     }

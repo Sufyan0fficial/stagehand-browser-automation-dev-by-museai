@@ -65,27 +65,36 @@ export async function runProfile({
   credentials, // { username, password }
   location,
   model, // optional { modelName, apiKey }
+  savedCdpUrl, // CDP URL of this profile's automation Chrome from a prior run
   log = () => {},
 }) {
   log(`Launching Chrome profile "${profile.name}" (${profile.dir})…`);
 
   // If this profile's automation Chrome is already open (previous run left
-  // it open), reconnect to it instead of launching a second copy.
+  // it open), reconnect to it instead of launching a second copy — a second
+  // launch against the same User Data dir just opens an about:blank tab in
+  // the running window and exits with code 0.
   let browser = null;
+  const candidates = [];
+  if (savedCdpUrl) candidates.push(savedCdpUrl);
   try {
     const portFile = path.join(userDataDir, "DevToolsActivePort");
     const [port] = fs.readFileSync(portFile, "utf8").trim().split("\n");
-    if (port) {
-      const cdpUrl = `http://127.0.0.1:${port.trim()}`;
+    if (port) candidates.push(`http://127.0.0.1:${port.trim()}`);
+  } catch {}
+  for (const cdpUrl of [...new Set(candidates)]) {
+    try {
       const res = await fetch(`${cdpUrl}/json/version`, {
         signal: AbortSignal.timeout(2000),
       });
-      if (res.ok) {
-        log("Profile already open under automation — reconnecting to it.");
-        browser = await localBrowser.connect({ cdpUrl });
-      }
+      if (!res.ok) continue;
+      log("Profile already open under automation — reconnecting to it.");
+      browser = await localBrowser.connect({ cdpUrl });
+      break;
+    } catch (e) {
+      log(`Reconnect via ${cdpUrl} failed (${e.message}); will launch fresh if needed.`);
     }
-  } catch {}
+  }
 
   if (!browser) {
     browser = await localBrowser.launch({
@@ -208,7 +217,7 @@ export async function runProfile({
       );
     }
     succeeded = true;
-    return { ok: vpnConnected, vpnConnected, ...ipInfo };
+    return { ok: vpnConnected, vpnConnected, cdpUrl: browser.cdpUrl, ...ipInfo };
   } finally {
     try { await stagehand?.close(); } catch {}
     if (succeeded) {
