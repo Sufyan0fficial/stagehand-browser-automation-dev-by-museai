@@ -9,8 +9,8 @@ import { localBrowser, Stagehand } from "@browserbasehq/stagehand";
 import fs from "node:fs";
 import path from "node:path";
 import { PIA_EXTENSION_ID, discoverExtensionId } from "./pia.js";
-import { openFacebook } from "./facebook.js";
-import { researchRegion } from "./research.js";
+import { runFacebookWorkflow } from "./facebook.js";
+import { researchRegion, regionNameFor } from "./research.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -224,8 +224,9 @@ export async function runProfile({
     // the account is seen from the intended region.
     let facebook = null;
     if (vpnConnected) {
-      facebook = await openFacebook(browser, {
+      facebook = await runFacebookWorkflow(browser, {
         pageUrl: facebookPageUrl,
+        region: regionNameFor(location),
         log,
       }).catch((e) => {
         log(`Facebook step error: ${e.message}`);

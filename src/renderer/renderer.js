@@ -276,6 +276,22 @@ function renderDashboard() {
       <li>Advertisements discovered: <strong>${research?.ads?.length ?? 0}</strong> (discovery only — never clicked)</li>
       <li>Awaiting your approval: <strong>${approvals.filter((a) => a.state === "pending").length}</strong></li>
     </ul>
+    ${fb.execution ? `
+    <h4>Facebook workflow execution (actual)</h4>
+    <ul class="dash-summary">
+      <li>Account verified: <strong>${fb.execution.accountVerified ? "yes" : "no"}</strong></li>
+      <li>Notifications reviewed: <strong>${fb.execution.notificationsReviewed ? `yes (${fb.execution.notifications?.length ?? 0} items)` : "no"}</strong></li>
+      <li>Facebook news search completed: <strong>${fb.execution.newsSearchCompleted ? "yes" : "no"}</strong></li>
+      <li>Recent posts reviewed: <strong>${fb.execution.recentPostsReviewed ?? 0}</strong></li>
+      <li>News recommendations generated: <strong>${fb.execution.recommendationsGenerated ?? 0}</strong></li>
+      <li>Relevant ads detected (actual Facebook ads): <strong>${fb.execution.adsChecked ? (fb.execution.adsDetected?.length ?? 0) : "not checked"}</strong></li>
+      <li>Regional news video opened: <strong>${fb.execution.newsVideoOpened ? "yes" : "no"}</strong></li>
+      <li>Errors/blocked: <strong>${escapeHtml((fb.execution.errors || []).join("; ") || "none")}</strong></li>
+    </ul>
+    ${(fb.execution.notifications || []).length ? `<h4>Recent notifications</h4>${fb.execution.notifications.map((n) => `<div class="dash-item">${escapeHtml(n.text)}</div>`).join("")}` : ""}
+    ${(fb.execution.recentPosts || []).length ? `<h4>Recent Facebook posts (regional news search)</h4>${fb.execution.recentPosts.map((i) => item(i)).join("")}` : ""}
+    ${(fb.execution.adsDetected || []).length ? `<h4>Sponsored ads observed (not clicked)</h4>${fb.execution.adsDetected.map((a) => `<div class="dash-item">${escapeHtml(a.snippet)}</div>`).join("")}` : ""}
+    ` : ""}
     ${research ? `
       <h4>Recommended to share (max 3/day — your approval required)</h4>
       ${research.recommendations.map((i) => item(i, `
