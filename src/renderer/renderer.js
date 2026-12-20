@@ -290,6 +290,7 @@ function renderDashboard() {
     </ul>
     ${(fb.execution.notifications || []).length ? `<h4>Recent notifications</h4>${fb.execution.notifications.map((n) => `<div class="dash-item">${escapeHtml(n.text)}</div>`).join("")}` : ""}
     ${(fb.execution.recentPosts || []).length ? `<h4>Recent Facebook posts (regional news search)</h4>${fb.execution.recentPosts.map((i) => item(i)).join("")}` : ""}
+    ${(fb.execution.recommendations || []).length ? `<h4>Sharing recommendations from Facebook posts (your approval required — nothing published)</h4>${fb.execution.recommendations.map((i) => item(i)).join("")}` : ""}
     ${(fb.execution.adsDetected || []).length ? `<h4>Sponsored ads observed (not clicked)</h4>${fb.execution.adsDetected.map((a) => `<div class="dash-item">${escapeHtml(a.snippet)}</div>`).join("")}` : ""}
     ` : ""}
     ${research ? `

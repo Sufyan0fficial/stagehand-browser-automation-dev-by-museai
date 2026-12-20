@@ -85,3 +85,22 @@ test("regionNameFor maps extension locations to research regions", () => {
   assert.equal(regionNameFor("UK London"), "London, UK");
   assert.equal(regionNameFor("France"), "France");
 });
+
+import { isVerifiedAccount, stepPageLoaded } from "../src/facebook.js";
+
+test("account is verified only with real logged-in Facebook signals", () => {
+  const loggedIn = {
+    onFacebook: true, hasLoggedInChrome: true,
+    checkpoint: false, loginForm: false,
+    url: "https://www.facebook.com/notifications", bodyLength: 5000,
+  };
+  assert.equal(isVerifiedAccount(loggedIn), true);
+  // Blank/error page: no login form, but also no logged-in chrome.
+  assert.equal(isVerifiedAccount({ onFacebook: false, hasLoggedInChrome: false, checkpoint: false, loginForm: false }), false);
+  // Logged-out landing on facebook.com without session chrome.
+  assert.equal(isVerifiedAccount({ ...loggedIn, hasLoggedInChrome: false }), false);
+  assert.equal(isVerifiedAccount({ ...loggedIn, checkpoint: true }), false);
+  assert.equal(stepPageLoaded(loggedIn, "/notifications"), true);
+  assert.equal(stepPageLoaded({ ...loggedIn, bodyLength: 0 }, "/notifications"), false);
+  assert.equal(stepPageLoaded(loggedIn, "/search/"), false);
+});
