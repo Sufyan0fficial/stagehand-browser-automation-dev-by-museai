@@ -148,8 +148,15 @@ async function handleRun(profileDir, mode) {
 
     settings.statuses[profileDir] = { ...result, at: new Date().toISOString() };
     saveSettings(settings);
-    log(`${mode === "setup" ? "Setup" : "Start"} complete for "${profile.name}".`);
-    return { ok: true, result };
+    if (result.vpnConnected) {
+      log(`${mode === "setup" ? "Setup" : "Start"} complete for "${profile.name}" — VPN connected.`);
+    } else {
+      log(
+        `${mode === "setup" ? "Setup" : "Start"} finished for "${profile.name}", ` +
+          "but the VPN is not connected yet (see warnings above)."
+      );
+    }
+    return { ok: !!result.vpnConnected, result };
   } catch (err) {
     log(`Error: ${err.message}`);
     return { ok: false, error: err.message };

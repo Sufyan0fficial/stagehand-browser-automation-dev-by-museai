@@ -86,6 +86,7 @@ export async function runProfile({
   });
 
   let stagehand = null;
+  let succeeded = false;
   try {
     log("Chrome launched. Connecting Stagehand…");
     try {
@@ -157,11 +158,35 @@ export async function runProfile({
       `Verified public IP: ${ipInfo.ip} — ${ipInfo.city || "?"}, ` +
         `${ipInfo.country || "?"}`
     );
-    return { ok: true, ...ipInfo };
+
+    // Honest completion: the extension itself must show a VPN IP.
+    // "VPN IP -" means the proxy never connected, whatever the IP
+    // check returned (it would just be the user's local IP).
+    const extText = await page
+      .evaluate(() => document.body.innerText || "")
+      .catch(() => "");
+    const vpnConnected = /VPN IP\s*\d{1,3}(?:\.\d{1,3}){3}/i.test(extText);
+    if (!vpnConnected) {
+      log(
+        "Warning: PIA still shows no VPN IP, so the VPN is NOT connected " +
+          "yet — the IP above is likely your local IP."
+      );
+    }
+    succeeded = true;
+    return { ok: vpnConnected, vpnConnected, ...ipInfo };
   } finally {
-    // Leave Chrome open for the user; only detach the automation.
     try { await stagehand?.close(); } catch {}
-    try { await browser.disconnect(); } catch {}
+    if (succeeded) {
+      // Leave Chrome open for the user; only detach the automation.
+      try { await browser.disconnect(); } catch {}
+    } else {
+      // Close ONLY this profile's automation Chrome. Leaving it running
+      // holds the launcher-dir lock, so the automatic retry (and the
+      // next click) just hands off to that window and exits with
+      // "Chrome exited before its debugging port was ready".
+      log("Closing this profile's automation Chrome window after the failure…");
+      try { await browser.close(); } catch {}
+    }
   }
 }
 
@@ -243,18 +268,30 @@ async function dumpUi(page, log, label) {
   log(`${label} UI text: "${text}"`);
   const buttons = await page
     .evaluate(() =>
-      [...document.querySelectorAll("button, [role='button'], [role='switch'], a")]
-        .filter((e) => e.offsetParent !== null)
-        .map((e) =>
-          [
+      // Include icon-only controls: the power button / region row may be
+      // plain divs with an SVG and cursor:pointer, no button semantics.
+      [...document.querySelectorAll("button, [role='button'], [role='switch'], a, div, span")]
+        .filter(
+          (e) =>
+            e.offsetParent !== null &&
+            (e.tagName === "BUTTON" ||
+              e.tagName === "A" ||
+              e.getAttribute("role") ||
+              getComputedStyle(e).cursor === "pointer")
+        )
+        .map((e) => {
+          const r = e.getBoundingClientRect();
+          return [
             e.tagName.toLowerCase(),
-            (e.textContent || "").trim().slice(0, 30),
+            (e.textContent || "").trim().replace(/\s+/g, " ").slice(0, 30),
             e.getAttribute("aria-label") || "",
             e.getAttribute("title") || "",
-            (e.className || "").toString().slice(0, 40),
-          ].join("|")
-        )
-        .slice(0, 20)
+            (typeof e.className === "string" ? e.className : "").slice(0, 40),
+            e.querySelector("svg") ? "svg" : "",
+            `${Math.round(r.width)}x${Math.round(r.height)}`,
+          ].join("|");
+        })
+        .slice(0, 30)
     )
     .catch(() => []);
   log(`${label} buttons: ${JSON.stringify(buttons)}`);
@@ -266,19 +303,41 @@ async function selectRegion(page, stagehand, location, model, log) {
   await dumpUi(page, log, "Before region select");
 
   // Open the region picker. The main screen shows "Current Region <name>";
-  // the whole row is clickable, so click the label and its ancestors.
-  await page.evaluate(() => {
-    const els = [...document.querySelectorAll("button, a, [role='button'], div, span, li")];
-    const label = els
-      .filter((e) => /current region/i.test(e.textContent || ""))
-      .sort((a, b) => (a.textContent || "").length - (b.textContent || "").length)[0];
-    let el = label;
-    for (let i = 0; el && i < 5; i++) {
-      el.click();
-      el = el.parentElement;
-    }
-  });
-  await page.waitForTimeout(1500);
+  // the whole row is clickable. Click ONE candidate at a time (label,
+  // then each ancestor) and stop as soon as the picker opens — clicking
+  // label + ancestors in a row can toggle the picker open and shut again.
+  const pickerOpen = () =>
+    page
+      .evaluate(() => {
+        const text = document.body.innerText || "";
+        const hasSearch = [...document.querySelectorAll("input")].some(
+          (i) => i.offsetParent !== null && i.type !== "password"
+        );
+        // Picker is open when the main screen is replaced by a list:
+        // a search box appears, or the text grows well past the main
+        // screen's "Current Region … IP … VPN IP …" summary.
+        return hasSearch || (text.length > 200 && !/current region/i.test(text));
+      })
+      .catch(() => false);
+
+  for (let depth = 0; depth < 5 && !(await pickerOpen()); depth++) {
+    const clicked = await page
+      .evaluate((d) => {
+        const els = [...document.querySelectorAll("button, a, [role='button'], div, span, li")];
+        const label = els
+          .filter((e) => /current region/i.test(e.textContent || ""))
+          .sort((a, b) => (a.textContent || "").length - (b.textContent || "").length)[0];
+        let el = label;
+        for (let i = 0; el && i < d; i++) el = el.parentElement;
+        if (!el) return false;
+        el.click();
+        return true;
+      }, depth)
+      .catch(() => false);
+    if (!clicked) break;
+    await page.waitForTimeout(1200);
+  }
+  log(`Region picker open: ${await pickerOpen()}`);
   await dumpUi(page, log, "After region-row click");
 
   // Type into the search box if the picker has one.
@@ -364,7 +423,7 @@ async function connect(page, stagehand, model, log) {
       `${e.getAttribute("aria-label") || ""} ${e.getAttribute("title") || ""} ${e.className || ""} ${e.id || ""}`;
     const target =
       els.find((e) => /power|connect|toggle/i.test(hint(e))) ||
-      els.find((e) => /^(connect|turn on)$/i.test((e.textContent || "").trim())) ||
+      els.find((e) => /^(connect|turn on|on|off)$/i.test((e.textContent || "").trim())) ||
       els.find((e) => e.getAttribute("role") === "switch");
     if (!target) return false;
     target.click();
