@@ -9,7 +9,7 @@ import {
   prepareIsolatedUserDataDir,
   killLauncherChrome,
 } from "./profiles.js";
-import { ensurePiaExtension, PIA_LOCATIONS } from "./pia.js";
+import { ensurePiaExtension, PIA_LOCATIONS, PIA_LOCATION_GROUPS } from "./pia.js";
 import { runProfile } from "./automation.js";
 import {
   loadSettings,
@@ -52,6 +52,7 @@ ipcMain.handle("get-state", () => {
     chromeRunning: isChromeRunning(userDataDir),
     profiles: listChromeProfiles(userDataDir),
     locations: PIA_LOCATIONS,
+    locationGroups: PIA_LOCATION_GROUPS,
     piaUsername: settings.piaUsername,
     hasPassword: !!settings.piaPasswordEnc,
     profileLocations: settings.locations,

@@ -57,7 +57,12 @@ button:disabled { opacity: 0.5; cursor: wait; }
   display: none;
 }
 .combo .dropdown.open { display: block; }
-.combo .option { padding: 8px 11px; cursor: pointer; font-size: 14px; color: #e8ecf4; }
+.combo .option { padding: 8px 11px 8px 22px; cursor: pointer; font-size: 14px; color: #e8ecf4; }
+.combo .group-header {
+  padding: 8px 11px 4px; font-size: 11px; font-weight: 700;
+  letter-spacing: .08em; text-transform: uppercase; color: #93a0b8;
+  position: sticky; top: 0; background: #1c2740;
+}
 .combo .option:hover, .combo .option.active { background: #2f6bff; }
 .combo .option mark { background: transparent; color: #ffd166; font-weight: 700; }
 .empty { color: #93a0b8; padding: 8px 0; }

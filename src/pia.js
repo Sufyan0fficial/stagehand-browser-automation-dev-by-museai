@@ -102,25 +102,50 @@ export function crxToZip(buf) {
 }
 
 /**
- * Locations actually available in the PIA browser extension
- * (per PIA's support article "How Do Your Browser Extensions Work?").
- * Labels use the city/country wording the extension shows.
+ * Locations exactly as the PIA extension lists them: grouped by country,
+ * each country expanding to its locations, using the extension's own
+ * naming ("US Atlanta", "UK London", "DE Frankfurt", "IT Milano"…).
+ * Source: PIA support article "How Do Your Browser Extensions Work?"
+ * cross-checked against the extension's region picker.
  */
-export const PIA_LOCATIONS = [
-  // United States
-  "US West", "Silicon Valley", "Los Angeles", "Seattle", "Las Vegas",
-  "Denver", "Texas", "Houston", "Chicago", "Miami", "Atlanta",
-  "Washington, D.C.", "New York", "Trenton",
-  // United Kingdom
-  "London", "Manchester", "Southampton",
-  // Europe
-  "Germany - Frankfurt", "Germany - Berlin", "Netherlands (Amsterdam)",
-  "France", "Italy (Milan)", "Spain (Madrid)", "Belgium", "Austria",
-  "Switzerland", "Luxembourg", "Ireland", "Denmark", "Norway",
-  "Sweden (Stockholm)", "Finland (Helsinki)", "Poland", "Czech Republic",
-  "Hungary", "Romania",
-  // Rest of world
-  "Canada (Montreal)", "Singapore", "India (Mumbai)", "Japan (Tokyo)",
-  "Australia - Sydney", "Australia - Melbourne", "New Zealand",
-  "Israel", "United Arab Emirates",
+export const PIA_LOCATION_GROUPS = [
+  {
+    country: "United States",
+    locations: [
+      "US West", "US Silicon Valley", "US Los Angeles", "US Seattle",
+      "US Las Vegas", "US Denver", "US Texas", "US Houston", "US Chicago",
+      "US Miami", "US Atlanta", "US Washington DC", "US New York",
+      "US Trenton",
+    ],
+  },
+  {
+    country: "United Kingdom",
+    locations: ["UK London", "UK Manchester", "UK Southampton"],
+  },
+  {
+    country: "Germany",
+    locations: ["DE Frankfurt", "DE Berlin"],
+  },
+  {
+    country: "Europe",
+    locations: [
+      "Netherlands", "France", "IT Milano", "ES Madrid", "Belgium",
+      "Austria", "Luxembourg", "Ireland", "Denmark", "Norway", "Sweden",
+      "Finland", "Poland", "Czech Republic", "Hungary", "Romania",
+    ],
+  },
+  {
+    country: "Asia Pacific",
+    locations: [
+      "Singapore", "India", "Japan", "Australia Sydney",
+      "Australia Melbourne", "New Zealand",
+    ],
+  },
+  {
+    country: "Americas & Middle East",
+    locations: ["Canada Montreal", "Israel", "United Arab Emirates"],
+  },
 ];
+
+/** Flat list, for backwards compatibility. */
+export const PIA_LOCATIONS = PIA_LOCATION_GROUPS.flatMap((g) => g.locations);

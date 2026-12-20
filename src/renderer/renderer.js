@@ -118,23 +118,40 @@ function attachLocationCombobox(input, dropdown, onPick) {
 
   const render = () => {
     const q = input.value.trim().toLowerCase();
-    current = state.locations.filter((loc) => loc.toLowerCase().includes(q));
+    current = [];
     dropdown.innerHTML = "";
+    // Grouped by country, exactly like the extension's region picker.
+    // Filtering matches the country name or the location name.
+    for (const group of state.locationGroups || []) {
+      const matches = group.locations.filter(
+        (loc) =>
+          !q ||
+          loc.toLowerCase().includes(q) ||
+          group.country.toLowerCase().includes(q)
+      );
+      if (!matches.length) continue;
+      const header = document.createElement("div");
+      header.className = "group-header";
+      header.textContent = group.country;
+      dropdown.appendChild(header);
+      for (const loc of matches) {
+        const i = current.length;
+        current.push(loc);
+        const opt = document.createElement("div");
+        opt.className = "option" + (i === activeIndex ? " active" : "");
+        opt.innerHTML = highlight(loc, q);
+        opt.onmousedown = (e) => {
+          e.preventDefault();
+          input.value = loc;
+          onPick(loc);
+          close();
+        };
+        dropdown.appendChild(opt);
+      }
+    }
     if (!current.length) {
       dropdown.innerHTML = '<div class="option">No matching location</div>';
     }
-    current.forEach((loc, i) => {
-      const opt = document.createElement("div");
-      opt.className = "option" + (i === activeIndex ? " active" : "");
-      opt.innerHTML = highlight(loc, q);
-      opt.onmousedown = (e) => {
-        e.preventDefault();
-        input.value = loc;
-        onPick(loc);
-        close();
-      };
-      dropdown.appendChild(opt);
-    });
     dropdown.classList.add("open");
   };
 
@@ -155,7 +172,7 @@ function attachLocationCombobox(input, dropdown, onPick) {
           ? Math.min(activeIndex + 1, current.length - 1)
           : Math.max(activeIndex - 1, 0);
       render();
-      dropdown.children[activeIndex]?.scrollIntoView({ block: "nearest" });
+      dropdown.querySelectorAll(".option")[activeIndex]?.scrollIntoView({ block: "nearest" });
     } else if (e.key === "Enter" && activeIndex >= 0 && current[activeIndex]) {
       input.value = current[activeIndex];
       onPick(input.value);
