@@ -173,8 +173,20 @@ export async function runProfile({
     await selectRegion(page, stagehand, location, model, log);
     await connect(page, stagehand, model, log);
 
+    // Poll for the extension to show a VPN IP (proxy connect can take
+    // well over a few seconds) instead of a fixed short wait that
+    // reports "not connected" while it is still connecting.
     log("Waiting for the VPN connection to settle…");
-    await sleep(6000);
+    for (let i = 0; i < 30; i++) {
+      const t = await page
+        .evaluate(() => document.body.innerText || "")
+        .catch(() => "");
+      if (/VPN IP\s*\d{1,3}(?:\.\d{1,3}){3}/i.test(t)) {
+        log("PIA shows a VPN IP — connected.");
+        break;
+      }
+      await sleep(1000);
+    }
 
     const ipInfo = await verifyIp(browser, log);
     log(
@@ -218,8 +230,13 @@ export async function runProfile({
 async function dismissOnboarding(page, log) {
   for (let i = 0; i < 6; i++) {
     const clicked = await page.evaluate(() => {
+      // Visibility via rect, not offsetParent: fixed-position elements
+      // (common in extension popups) have offsetParent === null.
       const els = [...document.querySelectorAll("button, a, [role='button']")]
-        .filter((e) => e.offsetParent !== null);
+        .filter((e) => {
+          const r = e.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
       const target =
         els.find((e) => /^get started$/i.test((e.textContent || "").trim())) ||
         els.find((e) => /^skip$/i.test((e.textContent || "").trim()));
@@ -358,10 +375,14 @@ async function selectRegion(page, stagehand, location, model, log) {
         const hasSearch = [...document.querySelectorAll("input")].some(
           (i) => i.offsetParent !== null && i.type !== "password"
         );
-        // Picker is open when the main screen is replaced by a list:
-        // a search box appears, or the text grows well past the main
-        // screen's "Current Region … IP … VPN IP …" summary.
-        return hasSearch || (text.length > 200 && !/current region/i.test(text));
+        // Picker is open when a search box appears, or the text grows
+        // well past the main screen's short "Current Region … IP …
+        // VPN IP …" summary (~70 chars). Do not require "Current
+        // Region" to disappear: the picker may render as an overlay
+        // that keeps the main-screen header in the DOM, and treating
+        // that as closed makes the loop click the row again and
+        // toggle the picker shut.
+        return hasSearch || text.length > 200;
       })
       .catch(() => false);
 
@@ -399,6 +420,27 @@ async function selectRegion(page, stagehand, location, model, log) {
     search.dispatchEvent(new Event("change", { bubbles: true }));
   }, location);
   await page.waitForTimeout(1200);
+
+  if (!(await pickerOpen())) {
+    // Picker never opened. If the main screen already shows the wanted
+    // region, that is success; otherwise do NOT text-click on the main
+    // screen — clicking the current-region label there can open the
+    // picker and leave the connect step staring at the list.
+    const mainText = await page
+      .evaluate(() => document.body.innerText || "")
+      .catch(() => "");
+    const current = mainText.match(/current region\s*\n?\s*([^\n]+)/i)?.[1]?.trim();
+    const wanted = [location, location.split(" - ").pop(),
+      location.match(/\(([^)]+)\)/)?.[1]].filter(Boolean);
+    if (current && wanted.some(
+      (w) => w.toLowerCase() === current.toLowerCase())) {
+      log(`Location already set to ${current}.`);
+      return;
+    }
+    log(`Warning: region picker did not open (current region: ${current || "?"}); keeping current region.`);
+    await dumpUi(page, log, "Region picker (not open)");
+    return;
+  }
 
   const clicked = await clickRegionByText(page, location);
   if (clicked) {
@@ -463,13 +505,39 @@ async function connect(page, stagehand, model, log) {
   await dumpUi(page, log, "Before connect");
   const clicked = await page.evaluate(() => {
     const els = [...document.querySelectorAll("button, [role='switch'], [role='button'], input[type='checkbox'], a, div, span")]
-      .filter((e) => e.offsetParent !== null);
+      .filter((e) => {
+        const r = e.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
     const hint = (e) =>
       `${e.getAttribute("aria-label") || ""} ${e.getAttribute("title") || ""} ${e.className || ""} ${e.id || ""}`;
-    const target =
+    let target =
       els.find((e) => /power|connect|toggle/i.test(hint(e))) ||
       els.find((e) => /^(connect|turn on|on|off)$/i.test((e.textContent || "").trim())) ||
       els.find((e) => e.getAttribute("role") === "switch");
+    if (!target) {
+      // Fallback from the real main screen: the power control is one
+      // large circular icon-only element near the top, with no text
+      // and possibly no power/connect hint in its class. Take the
+      // smallest visible clickable SVG element at least 80x80 in the
+      // upper part of the popup (ancestors are bigger; the region
+      // row below is wide and short, so it does not qualify).
+      target = els
+        .filter((e) => {
+          const r = e.getBoundingClientRect();
+          return (
+            e.querySelector("svg") &&
+            r.width >= 80 && r.height >= 80 &&
+            r.top < 400 &&
+            getComputedStyle(e).cursor === "pointer"
+          );
+        })
+        .sort((a, b) => {
+          const ra = a.getBoundingClientRect();
+          const rb = b.getBoundingClientRect();
+          return ra.width * ra.height - rb.width * rb.height;
+        })[0];
+    }
     if (!target) return false;
     target.click();
     return true;
