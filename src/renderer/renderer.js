@@ -72,7 +72,6 @@ function renderProfiles() {
           <span class="dropdown"></span>
         </span>
       </label>
-      <button class="setup">Setup</button>
       <button class="start primary">Start</button>
     `;
 
@@ -82,24 +81,22 @@ function renderProfiles() {
       window.api.saveLocation({ profileDir: profile.dir, location: value });
     });
 
-    const setupBtn = row.querySelector(".setup");
     const startBtn = row.querySelector(".start");
     const run = async (btn, fn, label) => {
       await window.api.saveLocation({
         profileDir: profile.dir,
         location: locInput.value.trim(),
       });
-      setupBtn.disabled = startBtn.disabled = true;
+      startBtn.disabled = true;
       const old = btn.textContent;
       btn.textContent = "Working…";
       addLog(`${label} started for "${profile.name}"…`);
       let res = await fn({ profileDir: profile.dir });
       btn.textContent = old;
-      setupBtn.disabled = startBtn.disabled = false;
+      startBtn.disabled = false;
       // Errors are already logged by the main process.
       refresh();
     };
-    setupBtn.onclick = () => run(setupBtn, window.api.setupProfile, "Setup");
     startBtn.onclick = () => run(startBtn, window.api.startProfile, "Start");
 
     wrap.appendChild(row);
