@@ -62,3 +62,26 @@ test("prepareIsolatedUserDataDir links the real profile and copies Local State",
   // Idempotent on second run.
   assert.equal(prepareIsolatedUserDataDir(userData, "Profile 4", root), launcher);
 });
+
+import { parseRssItems, regionNameFor } from "../src/research.js";
+
+test("parseRssItems extracts title/source/url/date", () => {
+  const xml = `<rss><channel><item>
+    <title>Atlanta council approves transit plan - AJC</title>
+    <link>https://example.com/story</link>
+    <pubDate>Sun, 20 Dec 2026 10:00:00 GMT</pubDate>
+    <description>&lt;p&gt;Summary &amp;amp; more&lt;/p&gt;</description>
+    <source url="https://ajc.com">AJC</source>
+  </item></channel></rss>`;
+  const items = parseRssItems(xml);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].title, "Atlanta council approves transit plan");
+  assert.equal(items[0].source, "AJC");
+  assert.equal(items[0].url, "https://example.com/story");
+});
+
+test("regionNameFor maps extension locations to research regions", () => {
+  assert.equal(regionNameFor("US Atlanta"), "Atlanta, Georgia");
+  assert.equal(regionNameFor("UK London"), "London, UK");
+  assert.equal(regionNameFor("France"), "France");
+});

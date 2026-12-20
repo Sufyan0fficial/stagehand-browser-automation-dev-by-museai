@@ -10,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { PIA_EXTENSION_ID, discoverExtensionId } from "./pia.js";
 import { openFacebook } from "./facebook.js";
+import { researchRegion } from "./research.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -232,12 +233,21 @@ export async function runProfile({
       });
     }
 
+    let research = null;
+    if (vpnConnected && location) {
+      research = await researchRegion(location, log).catch((e) => {
+        log(`Research error: ${e.message}`);
+        return null;
+      });
+    }
+
     succeeded = true;
     return {
       ok: vpnConnected,
       vpnConnected,
       cdpUrl: browser.cdpUrl,
       facebook,
+      research,
       ...ipInfo,
     };
   } finally {

@@ -66,3 +66,6 @@ button:disabled { opacity: 0.5; cursor: wait; }
 .combo .option:hover, .combo .option.active { background: #2f6bff; }
 .combo .option mark { background: transparent; color: #ffd166; font-weight: 700; }
 .empty { color: #93a0b8; padding: 8px 0; }
+.dash-item { border: 1px solid #26314d; border-radius: 8px; padding: 10px 12px; margin: 8px 0; }
+.dash-item button { margin-top: 6px; margin-right: 6px; }
+.dash-summary { line-height: 1.7; }

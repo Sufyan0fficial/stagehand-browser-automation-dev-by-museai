@@ -57,6 +57,7 @@ ipcMain.handle("get-state", () => {
     hasPassword: !!settings.piaPasswordEnc,
     profileLocations: settings.locations,
     profilePageUrls: settings.pageUrls || {},
+    research: settings.research || {},
     statuses: settings.statuses,
     llmModel: settings.llmModel,
     hasLlmKey: !!settings.llmApiKeyEnc,
@@ -165,7 +166,15 @@ async function handleRun(profileDir, mode) {
       });
     }
 
-    settings.statuses[profileDir] = { ...result, at: new Date().toISOString() };
+    const { research, ...statusResult } = result;
+    settings.statuses[profileDir] = { ...statusResult, at: new Date().toISOString() };
+    if (research) {
+      settings.research = settings.research || {};
+      settings.research[profileDir] = {
+        ...research,
+        approvals: research.recommendations.map((r) => ({ url: r.url, state: "pending" })),
+      };
+    }
     saveSettings(settings);
     if (result.vpnConnected) {
       log(`${mode === "setup" ? "Setup" : "Start"} complete for "${profile.name}" — VPN connected.`);
@@ -183,6 +192,32 @@ async function handleRun(profileDir, mode) {
     running.delete(profileDir);
   }
 }
+
+// Open a URL as a new tab in that profile's automation Chrome (for the
+// user to watch/read/share manually). Uses the saved CDP connection.
+ipcMain.handle("open-url-in-profile", async (_e, { profileDir, url }) => {
+  const settings = loadSettings();
+  const cdpUrl = settings.statuses[profileDir]?.cdpUrl;
+  if (!cdpUrl) return { ok: false, error: "Profile Chrome is not open — click Start first." };
+  try {
+    const res = await fetch(`${cdpUrl}/json/new?${encodeURIComponent(url)}`, { method: "PUT" });
+    return { ok: res.ok, error: res.ok ? undefined : `CDP open failed (${res.status})` };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+});
+
+ipcMain.handle("set-approval", (_e, { profileDir, url, state }) => {
+  const settings = loadSettings();
+  const entry = (settings.research || {})[profileDir];
+  if (entry) {
+    entry.approvals = (entry.approvals || []).map((a) =>
+      a.url === url ? { ...a, state } : a
+    );
+    saveSettings(settings);
+  }
+  return { ok: true };
+});
 
 ipcMain.handle("setup-profile", (_e, arg) =>
   handleRun(arg?.profileDir ?? arg, "setup")

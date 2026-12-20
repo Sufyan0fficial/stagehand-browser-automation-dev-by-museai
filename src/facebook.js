@@ -31,9 +31,15 @@ export async function openFacebook(browser, { pageUrl = "", log = () => {} } = {
   log(
     `Facebook logged in${state.accountName ? ` as "${state.accountName}"` : ""}.`
   );
+  if (state.notifications !== null && state.notifications !== undefined) {
+    log(`Notifications: ${state.notifications} unread.`);
+  }
+  if (state.restriction) {
+    log("⚠ This account appears restricted/limited by Facebook. Review manually; automation will not attempt to work around it.");
+  }
 
   if (!pageUrl) {
-    return { status: "logged_in", accountName: state.accountName, url: state.url };
+    return { status: "logged_in", accountName: state.accountName, notifications: state.notifications, restriction: !!state.restriction, url: state.url };
   }
 
   log(`Opening your Page: ${pageUrl}`);
@@ -63,6 +69,8 @@ export async function openFacebook(browser, { pageUrl = "", log = () => {} } = {
     accountName: state.accountName,
     pageTitle: pageState.title,
     canManage: pageState.canManage,
+    notifications: state.notifications,
+    restriction: !!state.restriction,
     url: pageState.url,
   };
 }
@@ -86,11 +94,20 @@ async function probeFacebook(page) {
       const label = profileEl?.getAttribute("aria-label") || "";
       const m = label.match(/your profile,?\s*(.+)/i);
       if (m) accountName = m[1].trim();
+      const restriction =
+        /your account has been restricted|account restricted|temporarily blocked|you can't post|feature limited/i.test(text);
+      // Notifications badge count from aria-labels like "Notifications, 3 unread".
+      let notifications = null;
+      const notifEl = document.querySelector('[aria-label^="Notifications"]');
+      const notifLabel = notifEl?.getAttribute("aria-label") || "";
+      const nm = notifLabel.match(/(\d+)\s*(unread|new)/i);
+      if (nm) notifications = parseInt(nm[1], 10);
+      else if (notifEl) notifications = 0;
       const canManage =
         /professional dashboard|manage page|edit page|page settings|meta business/i.test(
           text
         );
-      return { url, title: document.title, checkpoint, loginForm, accountName, canManage };
+      return { url, title: document.title, checkpoint, loginForm, accountName, canManage, restriction, notifications };
     })
     .catch(() => ({ url: "", title: "", checkpoint: false, loginForm: false }));
 }

@@ -26,6 +26,7 @@ async function refresh() {
     (state.chromeRunning ? "  • Chrome is currently running" : "");
 
   renderProfiles();
+  renderDashboard();
 }
 
 function renderProfiles() {
@@ -84,6 +85,12 @@ function renderProfiles() {
       state.profileLocations[profile.dir] = value;
       window.api.saveLocation({ profileDir: profile.dir, location: value });
     });
+
+    row.querySelector(".name").style.cursor = "pointer";
+    row.querySelector(".name").onclick = () => {
+      selectedProfileDir = profile.dir;
+      renderDashboard();
+    };
 
     const pageUrlInput = row.querySelector(".page-url");
     pageUrlInput.addEventListener("change", () => {
@@ -231,3 +238,79 @@ $("save-llm").onclick = async () => {
 
 $("refresh").onclick = refresh;
 refresh();
+
+// ---------------------------------------------------------- dashboard ---
+let selectedProfileDir = null;
+
+function renderDashboard() {
+  const el = $("dashboard");
+  const profile = state?.profiles.find((p) => p.dir === selectedProfileDir);
+  if (!profile) {
+    el.innerHTML = '<div class="empty">No profile selected yet.</div>';
+    return;
+  }
+  const status = state.statuses[profile.dir] || {};
+  const fb = status.facebook || {};
+  const research = (state.research || {})[profile.dir];
+
+  const item = (i, extra = "") => `
+    <div class="dash-item">
+      <div><strong>${escapeHtml(i.title)}</strong></div>
+      <div class="hint">${escapeHtml(i.source || "")}${i.date ? " • " + escapeHtml(new Date(i.date).toLocaleDateString()) : ""}</div>
+      ${i.summary ? `<div>${escapeHtml(i.summary)}</div>` : ""}
+      <button data-open="${escapeHtml(i.url)}">Open in profile</button> ${extra}
+    </div>`;
+
+  const approvals = research?.approvals || [];
+  const approvalFor = (url) => approvals.find((a) => a.url === url)?.state || "pending";
+
+  el.innerHTML = `
+    <h3>${escapeHtml(profile.name)} — ${escapeHtml(research?.region || state.profileLocations[profile.dir] || "no location set")}</h3>
+    <ul class="dash-summary">
+      <li>Facebook login: <strong>${escapeHtml(fb.status || "not checked yet")}</strong>${fb.accountName ? ` (${escapeHtml(fb.accountName)})` : ""}</li>
+      <li>Notifications: <strong>${fb.notifications ?? "—"}</strong> unread</li>
+      <li>Page access: <strong>${fb.canManage ? "management access detected" : fb.status === "page_open" ? "page open, management not confirmed" : "—"}</strong></li>
+      <li>Account restriction: <strong>${fb.restriction ? "⚠ appears restricted" : "none detected"}</strong></li>
+      <li>Regional news researched: <strong>${research?.news?.length ?? 0}</strong> items</li>
+      <li>Food/restaurant results: <strong>${research?.food?.length ?? 0}</strong></li>
+      <li>Advertisements discovered: <strong>${research?.ads?.length ?? 0}</strong> (discovery only — never clicked)</li>
+      <li>Awaiting your approval: <strong>${approvals.filter((a) => a.state === "pending").length}</strong></li>
+    </ul>
+    ${research ? `
+      <h4>Recommended to share (max 3/day — your approval required)</h4>
+      ${research.recommendations.map((i) => item(i, `
+        <span class="hint">Status: ${escapeHtml(approvalFor(i.url))}</span>
+        <button data-approve="${escapeHtml(i.url)}">Approve &amp; open share dialog</button>
+        <button data-reject="${escapeHtml(i.url)}">Reject</button>`)).join("")}
+      <h4>Regional news</h4>
+      ${research.news.map((i) => item(i)).join("")}
+      <h4>Food &amp; restaurants</h4>
+      ${research.food.map((i) => item(i)).join("")}
+      <h4>Regional news videos (watch manually)</h4>
+      ${research.videos.map((i) => item(i)).join("")}
+    ` : '<div class="empty">No research yet — click Start for this profile.</div>'}
+  `;
+
+  el.querySelectorAll("[data-open]").forEach((b) => {
+    b.onclick = async () => {
+      const res = await window.api.openUrlInProfile({ profileDir: profile.dir, url: b.dataset.open });
+      if (!res.ok) addLog(res.error, true);
+    };
+  });
+  el.querySelectorAll("[data-approve]").forEach((b) => {
+    b.onclick = async () => {
+      await window.api.setApproval({ profileDir: profile.dir, url: b.dataset.approve, state: "approved" });
+      // Opens Facebook's own share dialog; you review and publish manually.
+      const shareUrl = "https://www.facebook.com/sharer/sharer.php?u=" + encodeURIComponent(b.dataset.approve);
+      const res = await window.api.openUrlInProfile({ profileDir: profile.dir, url: shareUrl });
+      if (!res.ok) addLog(res.error, true);
+      refresh();
+    };
+  });
+  el.querySelectorAll("[data-reject]").forEach((b) => {
+    b.onclick = async () => {
+      await window.api.setApproval({ profileDir: profile.dir, url: b.dataset.reject, state: "rejected" });
+      refresh();
+    };
+  });
+}
