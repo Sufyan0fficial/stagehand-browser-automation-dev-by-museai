@@ -10,7 +10,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { PIA_EXTENSION_ID, discoverExtensionId } from "./pia.js";
 import { runFacebookWorkflow } from "./facebook.js";
-import { researchRegion, regionNameFor } from "./research.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -226,19 +225,10 @@ export async function runProfile({
     if (vpnConnected) {
       facebook = await runFacebookWorkflow(browser, {
         pageUrl: facebookPageUrl,
-        region: regionNameFor(location),
         log,
       }).catch((e) => {
         log(`Facebook step error: ${e.message}`);
         return { status: "error", error: e.message };
-      });
-    }
-
-    let research = null;
-    if (vpnConnected && location) {
-      research = await researchRegion(location, log).catch((e) => {
-        log(`Research error: ${e.message}`);
-        return null;
       });
     }
 
@@ -248,7 +238,6 @@ export async function runProfile({
       vpnConnected,
       cdpUrl: browser.cdpUrl,
       facebook,
-      research,
       ...ipInfo,
     };
   } finally {
