@@ -7,6 +7,7 @@ import {
   listChromeProfiles,
   isChromeRunning,
   prepareIsolatedUserDataDir,
+  killLauncherChrome,
 } from "./profiles.js";
 import { ensurePiaExtension, PIA_LOCATIONS } from "./pia.js";
 import { runProfile } from "./automation.js";
@@ -131,6 +132,10 @@ async function handleRun(profileDir, mode) {
       // Transient launch/connect failures: retry the whole run once.
       if (!/CDP connection closed|debugging port|timed out/i.test(err.message)) throw err;
       log(`Transient failure (${err.message}); retrying once…`);
+      // A stuck launch (e.g. Stagehand init timeout) can leave this
+      // profile's automation Chrome running and holding the launcher lock;
+      // clear ONLY that instance so the retry starts clean.
+      killLauncherChrome(launchUserDataDir, log);
       await new Promise((r) => setTimeout(r, 3000));
       result = await runProfile({
         profile,

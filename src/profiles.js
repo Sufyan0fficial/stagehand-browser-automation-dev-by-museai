@@ -190,3 +190,34 @@ export function prepareIsolatedUserDataDir(realUserDataDir, profileDir, baseDir)
   }
   return launcherDir;
 }
+
+/**
+ * Kill ONLY the automation Chrome instance for one profile's launcher dir
+ * (matched by --user-data-dir in its command line). Used to clear a stuck
+ * launch so a retry can start clean. Never touches the user's main Chrome
+ * or other profiles — their command lines don't contain this launcher path.
+ */
+export function killLauncherChrome(launcherDir, log = () => {}) {
+  try {
+    if (process.platform === "win32") {
+      const ps = [
+        `$procs = Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" |`,
+        `Where-Object { $_.CommandLine -like '*${launcherDir.replace(/'/g, "''")}*' };`,
+        `$procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue };`,
+        `($procs | Measure-Object).Count`,
+      ].join(" ");
+      const out = execFileSync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", ps],
+        { encoding: "utf8", windowsHide: true, timeout: 20000 }
+      ).trim();
+      const n = parseInt(out.split(/\s+/).pop(), 10) || 0;
+      if (n) log(`Cleared ${n} stuck automation Chrome process(es) for this profile.`);
+      return n;
+    }
+    execFileSync("pkill", ["-f", launcherDir]);
+    return 1;
+  } catch {
+    return 0;
+  }
+}

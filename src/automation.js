@@ -451,7 +451,39 @@ async function selectRegion(page, stagehand, location, model, log) {
     return;
   }
 
-  const clicked = await clickRegionByText(page, location);
+  let clicked = await clickRegionByText(page, location);
+  if (!clicked) {
+    // Search filtering can hide the row (e.g. typing "Miami" left an empty
+    // list). Clear the search and scroll the full list, retrying the click.
+    log(`"${location}" not visible after search — clearing search and scrolling the list…`);
+    await page.evaluate(() => {
+      const search = [...document.querySelectorAll("input")].find(
+        (i) => i.offsetParent !== null && i.type !== "password"
+      );
+      if (!search) return;
+      const setter = Object.getOwnPropertyDescriptor(
+        Object.getPrototypeOf(search), "value"
+      )?.set;
+      setter ? setter.call(search, "") : (search.value = "");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+      search.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await page.waitForTimeout(1000);
+    for (let i = 0; i < 12 && !clicked; i++) {
+      clicked = await clickRegionByText(page, location);
+      if (clicked) break;
+      await page.evaluate(() => {
+        const scrollers = [...document.querySelectorAll("div, ul")]
+          .filter((e) => e.scrollHeight > e.clientHeight + 50);
+        const target = scrollers.sort(
+          (a, b) => b.scrollHeight - a.scrollHeight
+        )[0];
+        if (target) target.scrollTop += target.clientHeight * 0.8;
+        else window.scrollBy(0, 400);
+      });
+      await page.waitForTimeout(600);
+    }
+  }
   if (clicked) {
     log(`Location set to ${location}.`);
     await page.waitForTimeout(1500);
