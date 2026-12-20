@@ -9,6 +9,7 @@ import { localBrowser, Stagehand } from "@browserbasehq/stagehand";
 import fs from "node:fs";
 import path from "node:path";
 import { PIA_EXTENSION_ID, discoverExtensionId } from "./pia.js";
+import { openFacebook } from "./facebook.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -66,6 +67,7 @@ export async function runProfile({
   location,
   model, // optional { modelName, apiKey }
   savedCdpUrl, // CDP URL of this profile's automation Chrome from a prior run
+  facebookPageUrl = "", // optional Facebook Page to open after VPN connects
   log = () => {},
 }) {
   log(`Launching Chrome profile "${profile.name}" (${profile.dir})…`);
@@ -216,8 +218,28 @@ export async function runProfile({
           "yet — the IP above is likely your local IP."
       );
     }
+
+    // Facebook page-management step, only once the VPN is actually up so
+    // the account is seen from the intended region.
+    let facebook = null;
+    if (vpnConnected) {
+      facebook = await openFacebook(browser, {
+        pageUrl: facebookPageUrl,
+        log,
+      }).catch((e) => {
+        log(`Facebook step error: ${e.message}`);
+        return { status: "error", error: e.message };
+      });
+    }
+
     succeeded = true;
-    return { ok: vpnConnected, vpnConnected, cdpUrl: browser.cdpUrl, ...ipInfo };
+    return {
+      ok: vpnConnected,
+      vpnConnected,
+      cdpUrl: browser.cdpUrl,
+      facebook,
+      ...ipInfo,
+    };
   } finally {
     try { await stagehand?.close(); } catch {}
     if (succeeded) {

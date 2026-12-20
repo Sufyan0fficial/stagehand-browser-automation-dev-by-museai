@@ -11,6 +11,7 @@ const DEFAULTS = {
   piaUsername: "",
   piaPasswordEnc: "",
   locations: {}, // profileDir -> location string
+  pageUrls: {}, // profileDir -> Facebook Page URL
   statuses: {}, // profileDir -> { ip, city, country, at }
   llmModel: "openai/gpt-5.4-mini",
   llmApiKeyEnc: "",

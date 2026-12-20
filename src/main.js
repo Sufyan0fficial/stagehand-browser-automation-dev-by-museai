@@ -56,6 +56,7 @@ ipcMain.handle("get-state", () => {
     piaUsername: settings.piaUsername,
     hasPassword: !!settings.piaPasswordEnc,
     profileLocations: settings.locations,
+    profilePageUrls: settings.pageUrls || {},
     statuses: settings.statuses,
     llmModel: settings.llmModel,
     hasLlmKey: !!settings.llmApiKeyEnc,
@@ -73,6 +74,14 @@ ipcMain.handle("save-credentials", (_e, { username, password }) => {
 ipcMain.handle("save-location", (_e, { profileDir, location }) => {
   const settings = loadSettings();
   settings.locations[profileDir] = location;
+  saveSettings(settings);
+  return { ok: true };
+});
+
+ipcMain.handle("save-page-url", (_e, { profileDir, pageUrl }) => {
+  const settings = loadSettings();
+  settings.pageUrls = settings.pageUrls || {};
+  settings.pageUrls[profileDir] = (pageUrl || "").trim();
   saveSettings(settings);
   return { ok: true };
 });
@@ -127,6 +136,7 @@ async function handleRun(profileDir, mode) {
         location: settings.locations[profileDir] || "",
         model: llmKey ? { modelName: settings.llmModel, apiKey: llmKey } : null,
         savedCdpUrl: settings.statuses[profileDir]?.cdpUrl,
+        facebookPageUrl: (settings.pageUrls || {})[profileDir] || "",
         log,
       });
     } catch (err) {
@@ -150,6 +160,7 @@ async function handleRun(profileDir, mode) {
         location: settings.locations[profileDir] || "",
         model: llmKey ? { modelName: settings.llmModel, apiKey: llmKey } : null,
         savedCdpUrl: settings.statuses[profileDir]?.cdpUrl,
+        facebookPageUrl: (settings.pageUrls || {})[profileDir] || "",
         log,
       });
     }

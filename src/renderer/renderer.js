@@ -61,7 +61,7 @@ function renderProfiles() {
         <div class="email">${escapeHtml(profile.email || profile.dir)}</div>
         <div class="status ${status ? "ok" : ""}">${
           status
-            ? `IP ${escapeHtml(status.ip)} — ${escapeHtml(status.city || "")}, ${escapeHtml(status.country || "")}`
+            ? `IP ${escapeHtml(status.ip)}${status.facebook ? ` • FB: ${escapeHtml(status.facebook.status)}` : ""}`
             : "Not set up yet"
         }</div>
       </div>
@@ -72,6 +72,10 @@ function renderProfiles() {
           <span class="dropdown"></span>
         </span>
       </label>
+      <label>Facebook Page URL
+        <input type="text" class="page-url" placeholder="facebook.com/YourPage"
+               value="${escapeHtml((state.profilePageUrls || {})[profile.dir] || "")}" />
+      </label>
       <button class="start primary">Start</button>
     `;
 
@@ -81,11 +85,20 @@ function renderProfiles() {
       window.api.saveLocation({ profileDir: profile.dir, location: value });
     });
 
+    const pageUrlInput = row.querySelector(".page-url");
+    pageUrlInput.addEventListener("change", () => {
+      window.api.savePageUrl({ profileDir: profile.dir, pageUrl: pageUrlInput.value.trim() });
+    });
+
     const startBtn = row.querySelector(".start");
     const run = async (btn, fn, label) => {
       await window.api.saveLocation({
         profileDir: profile.dir,
         location: locInput.value.trim(),
+      });
+      await window.api.savePageUrl({
+        profileDir: profile.dir,
+        pageUrl: pageUrlInput.value.trim(),
       });
       startBtn.disabled = true;
       const old = btn.textContent;
