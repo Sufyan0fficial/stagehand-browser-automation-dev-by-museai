@@ -23,6 +23,10 @@ export async function runFacebookWorkflow(
     }))
     .catch(() => ({ url: "", checkpoint: false, loginForm: false }));
 
+  if (!/facebook\.com/i.test(state.url || "")) {
+    log(`⚠ Facebook did not load (landed on ${state.url || "a blank/error page"}) — check that window manually.`);
+    return { status: "not_loaded", url: state.url };
+  }
   if (state.checkpoint) {
     log("⚠ Facebook is asking for verification — complete it manually in this window.");
     return { status: "verification_required", url: state.url };
@@ -33,11 +37,12 @@ export async function runFacebookWorkflow(
   }
 
   if (pageUrl) {
+    const target = /^https?:\/\//i.test(pageUrl) ? pageUrl : `https://${pageUrl}`;
     const pageTab = await browser.context.newPage();
-    await pageTab.goto(pageUrl).catch((e) =>
+    await pageTab.goto(target).catch((e) =>
       log(`Page navigation note: ${e.message}`)
     );
-    log(`Facebook open, and your Page opened in a second tab: ${pageUrl}`);
+    log(`Facebook open, and your Page opened in a second tab: ${target}`);
   } else {
     log("Facebook open — over to you for manual work.");
   }

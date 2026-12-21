@@ -240,8 +240,9 @@ $("refresh").onclick = refresh;
 refresh();
 
 // ---------------------------------------------------------- dashboard ---
-let selectedProfileDir = null;
-
+// Simplified per user: Start verifies the VPN location, opens Facebook,
+// and stops. The dashboard only reports that actual status — no
+// notifications, news, ads, research, or approvals.
 function renderDashboard() {
   const el = $("dashboard");
   const profile = state?.profiles.find((p) => p.dir === selectedProfileDir);
@@ -251,83 +252,20 @@ function renderDashboard() {
   }
   const status = state.statuses[profile.dir] || {};
   const fb = status.facebook || {};
-  const research = (state.research || {})[profile.dir];
-
-  const item = (i, extra = "") => `
-    <div class="dash-item">
-      <div><strong>${escapeHtml(i.title)}</strong></div>
-      <div class="hint">${escapeHtml(i.source || "")}${i.date ? " • " + escapeHtml(new Date(i.date).toLocaleDateString()) : ""}</div>
-      ${i.summary ? `<div>${escapeHtml(i.summary)}</div>` : ""}
-      <button data-open="${escapeHtml(i.url)}">Open in profile</button> ${extra}
-    </div>`;
-
-  const approvals = research?.approvals || [];
-  const approvalFor = (url) => approvals.find((a) => a.url === url)?.state || "pending";
-
+  const fbLabel = {
+    open: "open — over to you for manual work",
+    not_logged_in: "login form shown — log in manually in that window",
+    verification_required: "verification asked — complete it manually in that window",
+    not_loaded: "did not load — check that window manually",
+    error: `error${fb.error ? `: ${fb.error}` : ""}`,
+  }[fb.status] || "not opened yet";
   el.innerHTML = `
-    <h3>${escapeHtml(profile.name)} — ${escapeHtml(research?.region || state.profileLocations[profile.dir] || "no location set")}</h3>
+    <h3>${escapeHtml(profile.name)} — ${escapeHtml(state.profileLocations[profile.dir] || "no location set")}</h3>
     <ul class="dash-summary">
-      <li>Facebook login: <strong>${escapeHtml(fb.status || "not checked yet")}</strong>${fb.accountName ? ` (${escapeHtml(fb.accountName)})` : ""}</li>
-      <li>Notifications: <strong>${fb.notifications ?? "—"}</strong> unread</li>
-      <li>Page access: <strong>${fb.canManage ? "management access detected" : fb.status === "page_open" ? "page open, management not confirmed" : "—"}</strong></li>
-      <li>Account restriction: <strong>${fb.restriction ? "⚠ appears restricted" : "none detected"}</strong></li>
-      <li>Regional news researched: <strong>${research?.news?.length ?? 0}</strong> items</li>
-      <li>Food/restaurant results: <strong>${research?.food?.length ?? 0}</strong></li>
-      <li>Advertisements discovered: <strong>${research?.ads?.length ?? 0}</strong> (discovery only — never clicked)</li>
-      <li>Awaiting your approval: <strong>${approvals.filter((a) => a.state === "pending").length}</strong></li>
+      <li>VPN connected: <strong>${status.vpnConnected ? "yes" : status.at ? "no" : "not run yet"}</strong></li>
+      <li>Verified public IP: <strong>${status.ip ? escapeHtml(`${status.ip}${status.city || status.country ? ` — ${[status.city, status.country].filter(Boolean).join(", ")}` : ""}`) : "—"}</strong></li>
+      <li>Facebook: <strong>${escapeHtml(fbLabel)}</strong></li>
+      <li>Last run: <strong>${status.at ? escapeHtml(new Date(status.at).toLocaleString()) : "—"}</strong></li>
     </ul>
-    ${fb.execution ? `
-    <h4>Facebook workflow execution (actual)</h4>
-    <ul class="dash-summary">
-      <li>Account verified: <strong>${fb.execution.accountVerified ? "yes" : "no"}</strong></li>
-      <li>Notifications reviewed: <strong>${fb.execution.notificationsReviewed ? `yes (${fb.execution.notifications?.length ?? 0} items)` : "no"}</strong></li>
-      <li>Facebook news search completed: <strong>${fb.execution.newsSearchCompleted ? "yes" : "no"}</strong></li>
-      <li>Recent posts reviewed: <strong>${fb.execution.recentPostsReviewed ?? 0}</strong></li>
-      <li>News recommendations generated: <strong>${fb.execution.recommendationsGenerated ?? 0}</strong></li>
-      <li>Relevant ads detected (actual Facebook ads): <strong>${fb.execution.adsChecked ? (fb.execution.adsDetected?.length ?? 0) : "not checked"}</strong></li>
-      <li>Regional news video opened: <strong>${fb.execution.newsVideoOpened ? "yes" : "no"}</strong></li>
-      <li>Errors/blocked: <strong>${escapeHtml((fb.execution.errors || []).join("; ") || "none")}</strong></li>
-    </ul>
-    ${(fb.execution.notifications || []).length ? `<h4>Recent notifications</h4>${fb.execution.notifications.map((n) => `<div class="dash-item">${escapeHtml(n.text)}</div>`).join("")}` : ""}
-    ${(fb.execution.recentPosts || []).length ? `<h4>Recent Facebook posts (regional news search)</h4>${fb.execution.recentPosts.map((i) => item(i)).join("")}` : ""}
-    ${(fb.execution.recommendations || []).length ? `<h4>Sharing recommendations from Facebook posts (your approval required — nothing published)</h4>${fb.execution.recommendations.map((i) => item(i)).join("")}` : ""}
-    ${(fb.execution.adsDetected || []).length ? `<h4>Sponsored ads observed (not clicked)</h4>${fb.execution.adsDetected.map((a) => `<div class="dash-item">${escapeHtml(a.snippet)}</div>`).join("")}` : ""}
-    ` : ""}
-    ${research ? `
-      <h4>Recommended to share (max 3/day — your approval required)</h4>
-      ${research.recommendations.map((i) => item(i, `
-        <span class="hint">Status: ${escapeHtml(approvalFor(i.url))}</span>
-        <button data-approve="${escapeHtml(i.url)}">Approve &amp; open share dialog</button>
-        <button data-reject="${escapeHtml(i.url)}">Reject</button>`)).join("")}
-      <h4>Regional news</h4>
-      ${research.news.map((i) => item(i)).join("")}
-      <h4>Food &amp; restaurants</h4>
-      ${research.food.map((i) => item(i)).join("")}
-      <h4>Regional news videos (watch manually)</h4>
-      ${research.videos.map((i) => item(i)).join("")}
-    ` : '<div class="empty">No research yet — click Start for this profile.</div>'}
   `;
-
-  el.querySelectorAll("[data-open]").forEach((b) => {
-    b.onclick = async () => {
-      const res = await window.api.openUrlInProfile({ profileDir: profile.dir, url: b.dataset.open });
-      if (!res.ok) addLog(res.error, true);
-    };
-  });
-  el.querySelectorAll("[data-approve]").forEach((b) => {
-    b.onclick = async () => {
-      await window.api.setApproval({ profileDir: profile.dir, url: b.dataset.approve, state: "approved" });
-      // Opens Facebook's own share dialog; you review and publish manually.
-      const shareUrl = "https://www.facebook.com/sharer/sharer.php?u=" + encodeURIComponent(b.dataset.approve);
-      const res = await window.api.openUrlInProfile({ profileDir: profile.dir, url: shareUrl });
-      if (!res.ok) addLog(res.error, true);
-      refresh();
-    };
-  });
-  el.querySelectorAll("[data-reject]").forEach((b) => {
-    b.onclick = async () => {
-      await window.api.setApproval({ profileDir: profile.dir, url: b.dataset.reject, state: "rejected" });
-      refresh();
-    };
-  });
 }
