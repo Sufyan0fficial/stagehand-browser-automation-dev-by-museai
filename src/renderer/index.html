@@ -11,12 +11,12 @@
     <h1>Chrome Profiles</h1>
     <input id="search" type="search" placeholder="Search profiles…" />
   </header>
+  <nav class="tabs">
+    <button id="tab-profiles" class="tab active">Profiles</button>
+    <button id="tab-removed" class="tab">Removed <span id="removed-count"></span></button>
+  </nav>
   <p id="meta" class="muted"></p>
   <div id="list"></div>
-  <p id="restore" class="muted" hidden>
-    <span id="hidden-count"></span> removed from this list.
-    <button id="restore-btn" class="link">Show them again</button>
-  </p>
   <script src="renderer.js"></script>
 </body>
 </html>

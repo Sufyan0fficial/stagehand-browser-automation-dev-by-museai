@@ -41,7 +41,7 @@ ipcMain.handle("get-state", () => {
     userDataDir,
     chromeExe: chromeExecutable(),
     profiles: all.filter((p) => !hidden.has(p.dir)),
-    hiddenCount: all.filter((p) => hidden.has(p.dir)).length,
+    removedProfiles: all.filter((p) => hidden.has(p.dir)),
   };
 });
 
@@ -62,6 +62,14 @@ ipcMain.handle("open-profile", (_e, { profileDir }) => {
 ipcMain.handle("remove-profile", (_e, { profileDir }) => {
   const settings = loadSettings();
   settings.hiddenProfiles = [...new Set([...(settings.hiddenProfiles || []), profileDir])];
+  saveSettings(settings);
+  return { ok: true };
+});
+
+// Recover one removed profile back into the main list.
+ipcMain.handle("restore-profile", (_e, { profileDir }) => {
+  const settings = loadSettings();
+  settings.hiddenProfiles = (settings.hiddenProfiles || []).filter((d) => d !== profileDir);
   saveSettings(settings);
   return { ok: true };
 });

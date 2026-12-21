@@ -1,41 +1,33 @@
 // Simple portal: list Chrome profiles, Open one, or Remove it from
-// this list (the Chrome profile itself is never deleted).
+// this list (the Chrome profile itself is never deleted). Removed
+// profiles live in the Removed tab, where each can be recovered.
 let profiles = [];
+let removedProfiles = [];
+let tab = "profiles"; // "profiles" | "removed"
 
 const listEl = document.getElementById("list");
 const metaEl = document.getElementById("meta");
 const searchEl = document.getElementById("search");
-const restoreEl = document.getElementById("restore");
-const hiddenCountEl = document.getElementById("hidden-count");
+const tabProfiles = document.getElementById("tab-profiles");
+const tabRemoved = document.getElementById("tab-removed");
+const removedCountEl = document.getElementById("removed-count");
 
-function render() {
-  const q = searchEl.value.trim().toLowerCase();
-  const shown = profiles.filter(
-    (p) =>
-      !q ||
-      p.name.toLowerCase().includes(q) ||
-      (p.email || "").toLowerCase().includes(q) ||
-      p.dir.toLowerCase().includes(q)
-  );
-  listEl.innerHTML = "";
-  if (!shown.length) {
-    listEl.innerHTML = '<p class="muted">No profiles to show.</p>';
-    return;
-  }
-  for (const p of shown) {
-    const row = document.createElement("div");
-    row.className = "row";
+function profileRow(p) {
+  const row = document.createElement("div");
+  row.className = "row";
 
-    const info = document.createElement("div");
-    info.className = "info";
-    const name = document.createElement("div");
-    name.className = "name";
-    name.textContent = p.name;
-    const sub = document.createElement("div");
-    sub.className = "muted small";
-    sub.textContent = [p.email, p.dir].filter(Boolean).join(" · ");
-    info.append(name, sub);
+  const info = document.createElement("div");
+  info.className = "info";
+  const name = document.createElement("div");
+  name.className = "name";
+  name.textContent = p.name;
+  const sub = document.createElement("div");
+  sub.className = "muted small";
+  sub.textContent = [p.email, p.dir].filter(Boolean).join(" · ");
+  info.append(name, sub);
+  row.append(info);
 
+  if (tab === "profiles") {
     const openBtn = document.createElement("button");
     openBtn.className = "open";
     openBtn.textContent = "Open";
@@ -59,24 +51,61 @@ function render() {
       await refresh();
     };
 
-    row.append(info, openBtn, removeBtn);
-    listEl.append(row);
+    row.append(openBtn, removeBtn);
+  } else {
+    const recoverBtn = document.createElement("button");
+    recoverBtn.className = "open";
+    recoverBtn.textContent = "Recover";
+    recoverBtn.title = "Bring this profile back to the main list";
+    recoverBtn.onclick = async () => {
+      await window.api.restoreProfile({ profileDir: p.dir });
+      await refresh();
+    };
+    row.append(recoverBtn);
   }
+  return row;
+}
+
+function render() {
+  tabProfiles.classList.toggle("active", tab === "profiles");
+  tabRemoved.classList.toggle("active", tab === "removed");
+  removedCountEl.textContent = removedProfiles.length
+    ? `(${removedProfiles.length})`
+    : "";
+
+  const source = tab === "profiles" ? profiles : removedProfiles;
+  metaEl.textContent =
+    tab === "profiles"
+      ? `${profiles.length} profile(s)`
+      : `${removedProfiles.length} removed profile(s) — recover any of them back to the main list.`;
+
+  const q = searchEl.value.trim().toLowerCase();
+  const shown = source.filter(
+    (p) =>
+      !q ||
+      p.name.toLowerCase().includes(q) ||
+      (p.email || "").toLowerCase().includes(q) ||
+      p.dir.toLowerCase().includes(q)
+  );
+  listEl.innerHTML = "";
+  if (!shown.length) {
+    listEl.innerHTML = `<p class="muted">${
+      tab === "removed" ? "No removed profiles." : "No profiles to show."
+    }</p>`;
+    return;
+  }
+  for (const p of shown) listEl.append(profileRow(p));
 }
 
 async function refresh() {
   const state = await window.api.getState();
   profiles = state.profiles;
-  metaEl.textContent = `${profiles.length} profile(s) · ${state.userDataDir}`;
-  restoreEl.hidden = !state.hiddenCount;
-  hiddenCountEl.textContent = state.hiddenCount;
+  removedProfiles = state.removedProfiles;
   render();
 }
 
+tabProfiles.onclick = () => { tab = "profiles"; render(); };
+tabRemoved.onclick = () => { tab = "removed"; render(); };
 searchEl.addEventListener("input", render);
-document.getElementById("restore-btn").onclick = async () => {
-  await window.api.restoreProfiles();
-  await refresh();
-};
 
 refresh();

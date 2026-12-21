@@ -29,3 +29,9 @@ button.link {
   background: none; border: none; color: #1a73e8; padding: 0;
   font-size: inherit; text-decoration: underline;
 }
+.tabs { display: flex; gap: 8px; margin: 16px 0 4px; }
+button.tab {
+  background: #fff; border: 1px solid #cfd4da; color: #1a1d21;
+  padding: 7px 16px;
+}
+button.tab.active { background: #1a73e8; border-color: #1a73e8; color: #fff; }
