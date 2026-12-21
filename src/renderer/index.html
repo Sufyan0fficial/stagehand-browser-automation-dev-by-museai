@@ -1,68 +1,22 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'" />
-  <title>PIA Profile Manager</title>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'" />
+  <title>Chrome Profiles</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <header>
-    <h1>PIA Profile Manager</h1>
-    <p class="sub">Chrome profiles + Private Internet Access, automated with Stagehand.</p>
+    <h1>Chrome Profiles</h1>
+    <input id="search" type="search" placeholder="Search profiles…" />
   </header>
-
-  <section class="card" id="creds-card">
-    <h2>PIA account</h2>
-    <div class="row">
-      <label>Username
-        <input id="pia-username" type="text" placeholder="p1234567 or your email" autocomplete="off" />
-      </label>
-      <label>Password
-        <input id="pia-password" type="password" placeholder="••••••••" autocomplete="off" />
-      </label>
-      <button id="save-creds" class="primary">Save</button>
-    </div>
-    <p class="hint" id="creds-hint">Stored encrypted on this computer only (OS keychain).</p>
-  </section>
-
-  <section class="card">
-    <div class="row space-between">
-      <h2>Chrome profiles</h2>
-      <button id="refresh">↻ Refresh</button>
-    </div>
-    <input id="profile-search" type="text" placeholder="🔍 Search profiles by name or email…" />
-    <p class="hint" id="chrome-info"></p>
-    <div id="profiles"></div>
-
-    <h2>Profile status</h2>
-    <p class="hint">Click a profile name to view its status. Start verifies the VPN location, opens Facebook, and stops — everything after that is manual.</p>
-    <div id="dashboard"><div class="empty">No profile selected yet.</div></div>
-  </section>
-
-  <details class="card">
-    <summary>Advanced: Stagehand AI fallback (optional)</summary>
-    <p class="hint">
-      The app works without this. If you add an LLM API key, Stagehand's
-      <code>act()</code> is used as a fallback when the PIA extension UI
-      changes and a button can't be found automatically.
-    </p>
-    <div class="row">
-      <label>Model
-        <input id="llm-model" type="text" placeholder="openai/gpt-5.4-mini" />
-      </label>
-      <label>API key
-        <input id="llm-key" type="password" placeholder="sk-…" autocomplete="off" />
-      </label>
-      <button id="save-llm" class="primary">Save</button>
-    </div>
-  </details>
-
-  <section class="card">
-    <h2>Log</h2>
-    <div id="log"></div>
-  </section>
-
+  <p id="meta" class="muted"></p>
+  <div id="list"></div>
+  <p id="restore" class="muted" hidden>
+    <span id="hidden-count"></span> removed from this list.
+    <button id="restore-btn" class="link">Show them again</button>
+  </p>
   <script src="renderer.js"></script>
 </body>
 </html>
