@@ -5,6 +5,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import {
+  parseLastActiveProfiles,
+  parseProfileDirsFromCommandLines,
+} from "./openState.js";
 
 export function chromeUserDataDir() {
   const home = os.homedir();
@@ -220,4 +224,47 @@ export function killLauncherChrome(launcherDir, log = () => {}) {
   } catch {
     return 0;
   }
+}
+
+/** Command lines of running Chrome processes (best effort, [] on failure). */
+export function chromeCommandLines() {
+  try {
+    if (process.platform === "win32") {
+      const out = execFileSync(
+        "powershell.exe",
+        [
+          "-NoProfile", "-NonInteractive", "-Command",
+          "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | ForEach-Object { $_.CommandLine }",
+        ],
+        { encoding: "utf8", windowsHide: true, timeout: 15000 }
+      );
+      return out.split(/\r?\n/).filter(Boolean);
+    }
+    const out = execFileSync("ps", ["-ax", "-o", "command="], {
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    return out.split(/\r?\n/).filter((l) => /chrome|chromium/i.test(l));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Detect which profiles currently have an open Chrome window, from
+ * Local State (profile.last_active_profiles) plus browser-process
+ * command lines. Read-only: never closes or touches any profile.
+ * Returns { detected: [dir...], chromeRunning: boolean }.
+ */
+export function detectOpenProfiles(userDataDir = chromeUserDataDir()) {
+  const detected = new Set();
+  try {
+    const raw = fs.readFileSync(path.join(userDataDir, "Local State"), "utf8");
+    for (const dir of parseLastActiveProfiles(raw)) detected.add(dir);
+  } catch {}
+  const lines = chromeCommandLines();
+  for (const dir of parseProfileDirsFromCommandLines(lines, userDataDir)) {
+    detected.add(dir);
+  }
+  return { detected: [...detected], chromeRunning: isChromeRunning(userDataDir) };
 }

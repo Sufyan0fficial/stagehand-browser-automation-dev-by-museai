@@ -4,6 +4,8 @@
 let profiles = [];
 let removedProfiles = [];
 let tab = "profiles"; // "profiles" | "removed"
+const openingDirs = new Set(); // click in flight
+const justOpenedDirs = new Map(); // dir -> ts, until detection confirms
 
 const listEl = document.getElementById("list");
 const metaEl = document.getElementById("meta");
@@ -30,16 +32,45 @@ function profileRow(p) {
   if (tab === "profiles") {
     const openBtn = document.createElement("button");
     openBtn.className = "open";
-    openBtn.textContent = "Open";
-    openBtn.onclick = async () => {
-      openBtn.disabled = true;
+    openBtn.dataset.dir = p.dir;
+    // Open profiles stay disabled with text "Opened" while their Chrome
+    // window is open; polling re-enables the button once it closes.
+    const isOpen =
+      p.open || Date.now() - (justOpenedDirs.get(p.dir) || 0) < 20000;
+    if (openingDirs.has(p.dir)) {
       openBtn.textContent = "Opening…";
+      openBtn.disabled = true;
+    } else if (isOpen) {
+      openBtn.textContent = "Opened";
+      openBtn.disabled = true;
+      openBtn.title = "This Chrome profile is already open";
+    } else {
+      openBtn.textContent = "Open";
+      openBtn.disabled = false;
+    }
+    openBtn.onclick = async () => {
+      openingDirs.add(p.dir);
+      render();
       const res = await window.api.openProfile({ profileDir: p.dir });
-      openBtn.textContent = res.ok ? "Opened ✓" : "Failed";
-      setTimeout(() => {
-        openBtn.disabled = false;
-        openBtn.textContent = "Open";
-      }, 2000);
+      openingDirs.delete(p.dir);
+      if (res.ok) {
+        justOpenedDirs.set(p.dir, Date.now());
+        render();
+        refresh();
+// Keep button states live: a profile opened/closed outside the portal
+// (or closed after opening here) updates its button within seconds.
+setInterval(refresh, 4000); // confirm via detection on the next poll cycle
+      } else {
+        render();
+        const btn = listEl.querySelector(
+          `button.open[data-dir="${CSS.escape(p.dir)}"]`
+        );
+        if (btn) {
+          btn.textContent = "Failed";
+          btn.title = res.error || "Could not open Chrome";
+          setTimeout(render, 2000);
+        }
+      }
     };
 
     const removeBtn = document.createElement("button");
@@ -49,6 +80,9 @@ function profileRow(p) {
     removeBtn.onclick = async () => {
       await window.api.removeProfile({ profileDir: p.dir });
       await refresh();
+// Keep button states live: a profile opened/closed outside the portal
+// (or closed after opening here) updates its button within seconds.
+setInterval(refresh, 4000);
     };
 
     row.append(openBtn, removeBtn);
@@ -60,6 +94,9 @@ function profileRow(p) {
     recoverBtn.onclick = async () => {
       await window.api.restoreProfile({ profileDir: p.dir });
       await refresh();
+// Keep button states live: a profile opened/closed outside the portal
+// (or closed after opening here) updates its button within seconds.
+setInterval(refresh, 4000);
     };
     row.append(recoverBtn);
   }
@@ -97,11 +134,20 @@ function render() {
   for (const p of shown) listEl.append(profileRow(p));
 }
 
+let lastSignature = "";
 async function refresh() {
   const state = await window.api.getState();
   profiles = state.profiles;
   removedProfiles = state.removedProfiles;
-  render();
+  // Re-render only when something visible changed (profile list or any
+  // open/closed state), so polling doesn't disturb typing or clicks.
+  const signature = JSON.stringify(
+    [...profiles, ...removedProfiles].map((p) => [p.dir, p.name, !!p.open])
+  );
+  if (signature !== lastSignature) {
+    lastSignature = signature;
+    render();
+  }
 }
 
 tabProfiles.onclick = () => { tab = "profiles"; render(); };
@@ -109,3 +155,6 @@ tabRemoved.onclick = () => { tab = "removed"; render(); };
 searchEl.addEventListener("input", render);
 
 refresh();
+// Keep button states live: a profile opened/closed outside the portal
+// (or closed after opening here) updates its button within seconds.
+setInterval(refresh, 4000);

@@ -6,11 +6,29 @@ import {
   chromeUserDataDir,
   chromeExecutable,
   listChromeProfiles,
+  detectOpenProfiles,
 } from "./profiles.js";
+import { reconcileOpened } from "./openState.js";
 import { loadSettings, saveSettings } from "./store.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let win = null;
+
+// Profiles opened from this portal in this session: dir -> timestamp.
+// Trusted for a short grace period until OS detection catches up; after
+// that, detection decides, so closing a profile re-enables its button.
+const sessionOpened = new Map();
+
+// Detection shells out to the OS; cache briefly so renderer polling
+// stays cheap.
+let detectCache = { at: 0, value: { detected: [], chromeRunning: false } };
+function openProfileDirs(userDataDir) {
+  const now = Date.now();
+  if (now - detectCache.at > 3000) {
+    detectCache = { at: now, value: detectOpenProfiles(userDataDir) };
+  }
+  return reconcileOpened({ ...detectCache.value, sessionOpened, now });
+}
 
 function createWindow() {
   win = new BrowserWindow({
@@ -36,7 +54,11 @@ ipcMain.handle("get-state", () => {
   const settings = loadSettings();
   const hidden = new Set(settings.hiddenProfiles || []);
   const userDataDir = chromeUserDataDir();
-  const all = listChromeProfiles(userDataDir);
+  const openDirs = openProfileDirs(userDataDir);
+  const all = listChromeProfiles(userDataDir).map((p) => ({
+    ...p,
+    open: openDirs.has(p.dir),
+  }));
   return {
     userDataDir,
     chromeExe: chromeExecutable(),
@@ -55,6 +77,8 @@ ipcMain.handle("open-profile", (_e, { profileDir }) => {
     { detached: true, stdio: "ignore" }
   );
   child.unref();
+  sessionOpened.set(profileDir, Date.now());
+  detectCache.at = 0; // re-detect on next poll
   return { ok: true };
 });
 
