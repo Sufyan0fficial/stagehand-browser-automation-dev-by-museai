@@ -4,7 +4,6 @@ import {
   resolveInstruction,
   normalizeProfileFields,
   applyProfileFields,
-  needsApproval,
   parsePlannerResponse,
   buildPlannerPrompt,
   detectProfileChromeState,
@@ -45,12 +44,20 @@ test("applyProfileFields: merges patch, keeps other profiles, immutable", () => 
   assert.equal(after2["Default"].location, "Lahore");
 });
 
-test("needsApproval: destructive/final actions only", () => {
-  assert.equal(needsApproval("click the Submit button"), true);
-  assert.equal(needsApproval("click Pay now"), true);
-  assert.equal(needsApproval("delete the account"), true);
-  assert.equal(needsApproval("click the Settings link"), false);
-  assert.equal(needsApproval("type hello into the search box"), false);
+test("no approval gating: assigned task has full approval", async () => {
+  // User 2026-12-25: never ask approval repeatedly for an assigned
+  // task (global or per-profile) — scroll/submit/send/post included.
+  const logic = await import("../src/agentLogic.js");
+  assert.equal(logic.needsApproval, undefined);
+  const p = buildPlannerPrompt({
+    instruction: "scroll feed and post feedback",
+    profile: { dir: "Default", name: "Me" },
+    fields: {}, history: [], page: { url: "https://x.com", title: "", text: "" },
+  });
+  assert.match(p, /fully approved/);
+  assert.match(p, /never ask for approval/);
+  // need_user pause (CAPTCHA/OTP/2FA) still exists — not approval.
+  assert.match(p, /need_user/);
 });
 
 test("parsePlannerResponse: valid, fenced, invalid", () => {
@@ -118,6 +125,9 @@ import {
   GEMINI_FALLBACK_CHAIN,
   buildFallbackChain,
   isQuotaError,
+  isTransientError,
+  transientRetryPlan,
+  TRANSIENT_BACKOFF_MS,
   createQuotaFallback,
 } from "../src/agentLogic.js";
 
@@ -174,4 +184,27 @@ test("createQuotaFallback: models then next key, chain restarts, then null", () 
   // Single key: exhausts after chain.
   const one = createQuotaFallback({ selectedModel: "gemini-2.5-flash-lite", keyCount: 1 });
   assert.equal(one.advance(), null);
+});
+
+test("isTransientError: 503 high demand / 500 / UNAVAILABLE, not quota/400", () => {
+  // Exact user error 2026-12-25.
+  const e503 = Object.assign(
+    new Error('Gemini API error 503: {"error":{"code":503,"message":"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.","status":"UNAVAILABLE"}}'),
+    { status: 503 });
+  assert.equal(isTransientError(e503), true);
+  assert.equal(isQuotaError(e503), false);
+  assert.equal(isTransientError(Object.assign(new Error("x"), { status: 500 })), true);
+  assert.equal(isTransientError(new Error("UNAVAILABLE: model overloaded")), true);
+  assert.equal(isTransientError(new Error("Gemini API error 429: RESOURCE_EXHAUSTED")), false);
+  assert.equal(isTransientError(new Error("Gemini API error 400: bad request")), false);
+  assert.equal(isTransientError(new Error("network timeout")), false);
+  assert.equal(isTransientError(null), false);
+});
+
+test("transientRetryPlan: 5s retry same, then 15s/30s advance model/key", () => {
+  assert.deepEqual(TRANSIENT_BACKOFF_MS, [5000, 15000, 30000]);
+  assert.deepEqual(transientRetryPlan(0), { action: "retry-same", delayMs: 5000 });
+  assert.deepEqual(transientRetryPlan(1), { action: "advance", delayMs: 15000 });
+  assert.deepEqual(transientRetryPlan(2), { action: "advance", delayMs: 30000 });
+  assert.deepEqual(transientRetryPlan(9), { action: "advance", delayMs: 30000 });
 });

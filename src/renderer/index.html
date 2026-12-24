@@ -22,7 +22,7 @@
       <input id="gemini-key" type="password" placeholder="Add Gemini API key (saved encrypted, local only)" />
       <button id="add-gemini-key" class="open">Add Key</button>
     </div>
-    <p class="muted small">Auto-fallback: ek model ki quota (429) hit ho to agent khud agle model par chala jayega (3.5 Flash Lite 500/day → 3.1 Flash Lite 500/day → 20/day walay models), aur ek key ke saaray models khatam hon to agli API key par switch karke chain dobara shuru karega. <b>Note:</b> quota per Google project hai — extra key tabhi faida degi jab woh <b>doosre project/account</b> ki ho; same project ki keys ek hi quota share karti hain.</p>
+    <p class="muted small">Auto-fallback: ek model ki quota (429) ya high-demand (503) hit ho to agent wait/retry karke khud agle model par chala jayega (3.5 Flash Lite 500/day → 3.1 Flash Lite 500/day → 20/day walay models), aur ek key ke saaray models khatam hon to agli API key par switch karke chain dobara shuru karega. <b>Note:</b> quota per Google project hai — extra key tabhi faida degi jab woh <b>doosre project/account</b> ki ho; same project ki keys ek hi quota share karti hain.</p>
     <div class="settings-row">
       <select id="gemini-model" title="Gemini model"></select>
       <input id="gemini-model-custom" type="text" placeholder="custom model id, e.g. gemini-3.5-flash-lite" title="Custom Gemini model" class="hidden" />
@@ -31,11 +31,6 @@
       <span id="agent-settings-status" class="muted small"></span>
     </div>
     <p class="muted small" id="model-hint">Free API key par <b>gemini-3.5-flash-lite</b> ya <b>gemini-3.1-flash-lite</b> rakho — dono ki free quota <b>500 requests/day</b> hai. Dhyaan do: purana <b>gemini-2.5-flash-lite sirf 20/day</b> hai, aur 2.0 models / Pro ka free quota 0 hai. Agent har step par 2+ API calls karta hai, to 20/day wala model ek task mein khatam ho sakta hai. Exact limit AI Studio ke rate-limit page par dikhti hai (reset dopahar ~1 baje PKT).</p>
-    <div id="approval-bar" class="approval hidden">
-      <span id="approval-text"></span>
-      <button id="approval-yes" class="open">Approve</button>
-      <button id="approval-no" class="remove">Decline</button>
-    </div>
     <div id="agent-controls" class="hidden">
       <button id="stop-agent" class="remove">Stop Agent</button>
       <button id="resume-agent" class="open hidden">Resume (manual step done)</button>

@@ -153,7 +153,6 @@ ipcMain.handle("restore-profiles", () => {
 // One agent run at a time. Control object is mutated by stop/resume IPC.
 let agentRunningDir = null;
 let agentControl = null;
-let approvalResolve = null;
 
 function sendToRenderer(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
@@ -247,12 +246,6 @@ ipcMain.handle("run-agent", async (_e, { profileDir }) => {
   log(`Instruction source: ${source === "profile" ? "per-profile" : "global"}`);
   log(`Task: ${instruction}`);
 
-  const requestApproval = (actionText) =>
-    new Promise((resolve) => {
-      approvalResolve = resolve;
-      sendToRenderer("agent-approval", { profileDir, actionText });
-    });
-
   try {
     const result = await runAgent({
       profile,
@@ -265,7 +258,6 @@ ipcMain.handle("run-agent", async (_e, { profileDir }) => {
       model: settings.geminiModel || DEFAULT_GEMINI_MODEL,
       maxSteps: settings.agentMaxSteps || 25,
       control: agentControl,
-      requestApproval,
       log,
       onState: (state) =>
         sendToRenderer("agent-state", { profileDir, state }),
@@ -297,14 +289,12 @@ ipcMain.handle("run-agent", async (_e, { profileDir }) => {
   } finally {
     agentRunningDir = null;
     agentControl = null;
-    approvalResolve = null;
     detectCache.at = 0;
   }
 });
 
 ipcMain.handle("stop-agent", () => {
   if (agentControl) agentControl.stopped = true;
-  if (approvalResolve) { approvalResolve(false); approvalResolve = null; }
   return { ok: true };
 });
 
@@ -313,7 +303,3 @@ ipcMain.handle("resume-agent", () => {
   return { ok: true };
 });
 
-ipcMain.handle("agent-approval-response", (_e, { approved }) => {
-  if (approvalResolve) { approvalResolve(!!approved); approvalResolve = null; }
-  return { ok: true };
-});

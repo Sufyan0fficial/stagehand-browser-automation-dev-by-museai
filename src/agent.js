@@ -16,10 +16,11 @@ import {
 import {
   buildPlannerPrompt,
   parsePlannerResponse,
-  needsApproval,
   detectProfileChromeState,
   createQuotaFallback,
   isQuotaError,
+  isTransientError,
+  transientRetryPlan,
   DEFAULT_GEMINI_MODEL,
 } from "./agentLogic.js";
 
@@ -68,7 +69,8 @@ async function pageState(page) {
 /**
  * Run the agent for one profile.
  * control: { stopped: boolean, resume: boolean } mutated by main process.
- * requestApproval(actionText) -> Promise<boolean>
+ * No approval prompts: assigning the task is full approval. Only
+ * need_user (CAPTCHA/OTP/2FA/password) pauses for the user.
  * log(line), onState(state) callbacks for the UI.
  * Returns { status, output, summary, steps }.
  */
@@ -84,7 +86,6 @@ export async function runAgent({
   model = DEFAULT_GEMINI_MODEL,
   maxSteps = 25,
   control,
-  requestApproval = async () => true,
   log = () => {},
   onState = () => {},
 }) {
@@ -105,29 +106,67 @@ export async function runAgent({
     const { keyIndex, model: m } = fallback.current();
     return { keyIndex, apiKey: keys[keyIndex], model: m };
   };
+  // Interruptible wait so Stop still works during a backoff.
+  async function waitBackoff(ms) {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+      if (control.stopped) throw new Error("Stopped by user.");
+      await sleep(Math.min(500, until - Date.now()));
+    }
+  }
+
   async function withFallback(what, fn) {
+    let transientAttempts = 0;
     for (;;) {
       const creds = currentCreds();
       try {
         return await fn(creds);
       } catch (e) {
-        if (!isQuotaError(e)) throw e;
+        const quota = isQuotaError(e);
+        const transient = !quota && isTransientError(e);
+        if (!quota && !transient) throw e;
+
+        // Transient (503 high demand / 500 / UNAVAILABLE): first wait
+        // 5s and retry the SAME model (spikes are usually seconds),
+        // then 15s/30s backoff while falling back model -> key.
+        // Quota (429): model is done for the day, advance immediately.
+        let delayMs = 0;
+        if (transient) {
+          const plan = transientRetryPlan(transientAttempts);
+          transientAttempts += 1;
+          delayMs = plan.delayMs;
+          if (plan.action === "retry-same") {
+            log(`⚠ Gemini busy (${what}) on ${creds.model} (key #${creds.keyIndex + 1}): ` +
+              `${String(e.message || e).slice(0, 160)} — waiting ${delayMs / 1000}s, retrying same model…`);
+            await waitBackoff(delayMs);
+            continue;
+          }
+        }
+
         const next = fallback.advance();
         if (!next) {
-          throw new Error(
-            `Gemini quota khatam: saaray models (${fallback.models.join(", ")}) ` +
-            `aur saari ${keys.length} API key(s) par limit hit ho gayi (${what}). ` +
-            `Daily quota dopahar ~1 baje PKT reset hoti hai; ya doosre Google ` +
-            `project/account ki API key add karo (same project ki keys quota share karti hain).`
-          );
+          throw new Error(transient
+            ? `Gemini service high demand (503/UNAVAILABLE) saaray models ` +
+              `(${fallback.models.join(", ")}) aur saari ${keys.length} API key(s) par (${what}), ` +
+              `backoff retries ke baad bhi. Ye temporary hai — kuch minute baad Run Agent dobara dabao. ` +
+              `Chrome window open chhod di hai taake wahi se resume/inspect kar sako.`
+            : `Gemini quota khatam: saaray models (${fallback.models.join(", ")}) ` +
+              `aur saari ${keys.length} API key(s) par limit hit ho gayi (${what}). ` +
+              `Daily quota dopahar ~1 baje PKT reset hoti hai; ya doosre Google ` +
+              `project/account ki API key add karo (same project ki keys quota share karti hain). ` +
+              `Chrome window open chhod di hai.`);
         }
+        const why = transient ? `Gemini busy/503 (${what})` : `Quota hit (${what})`;
         if (next.type === "key") {
-          log(`⚠ Quota hit (${what}) — API key #${creds.keyIndex + 1} ke saaray models khatam, ` +
-            `ab API key #${next.keyIndex + 1} par switch, model chain dobara: ${next.model}`);
+          log(`⚠ ${why} — API key #${creds.keyIndex + 1} ke saaray models khatam, ` +
+            `ab API key #${next.keyIndex + 1} par switch, model chain dobara: ${next.model}` +
+            (delayMs ? ` (${delayMs / 1000}s wait ke baad)` : ""));
         } else {
-          log(`⚠ Quota hit (${what}) on ${creds.model} (key #${creds.keyIndex + 1}) — ` +
-            `auto-fallback model: ${next.model}`);
+          log(`⚠ ${why} on ${creds.model} (key #${creds.keyIndex + 1}) — ` +
+            `auto-fallback model: ${next.model}` +
+            (delayMs ? ` (${delayMs / 1000}s wait ke baad)` : ""));
         }
+        if (delayMs) await waitBackoff(delayMs);
       }
     }
   }
@@ -232,7 +271,6 @@ export async function runAgent({
   }
 
   let stagehand = null;
-  let succeeded = false;
   const history = [];
   const extracted = [];
   try {
@@ -261,7 +299,6 @@ export async function runAgent({
 
     for (let step = 1; step <= maxSteps; step++) {
       if (control.stopped) {
-        succeeded = true;
         return { status: "stopped", output: extracted.join("\n"), summary: "Stopped by user.", steps: step - 1 };
       }
       const state = await pageState(page);
@@ -281,7 +318,6 @@ export async function runAgent({
       if (plan.action === "done") {
         const output = [plan.output, ...extracted].filter(Boolean).join("\n");
         log(`Done. ${plan.summary || ""}`);
-        succeeded = true;
         return { status: "done", output, summary: plan.summary, steps: step };
       }
 
@@ -291,7 +327,6 @@ export async function runAgent({
         control.resume = false;
         while (!control.resume && !control.stopped) await sleep(500);
         if (control.stopped) {
-          succeeded = true;
           return { status: "stopped", output: extracted.join("\n"), summary: "Stopped while paused.", steps: step };
         }
         log("Resumed by user.");
@@ -312,16 +347,7 @@ export async function runAgent({
       }
 
       if (plan.action === "act") {
-        if (needsApproval(plan.instruction)) {
-          log(`Approval needed before: ${plan.instruction}`);
-          const approved = await requestApproval(plan.instruction);
-          if (!approved) {
-            log("User declined that action; telling the agent to find another way.");
-            history.push(`User DECLINED action: ${plan.instruction}. Do not retry it; finish or choose a different approach.`);
-            continue;
-          }
-          log("Approved by user.");
-        }
+        // Full approval: assigned task executes autonomously, no prompts.
         const result = await withFallback("act", (c) =>
           stagehand.act(plan.instruction, {
             model: { modelName: `google/${c.model}`, apiKey: c.apiKey },
@@ -348,7 +374,6 @@ export async function runAgent({
         continue;
       }
     }
-    succeeded = true;
     return {
       status: "max_steps",
       output: extracted.join("\n"),
@@ -356,19 +381,15 @@ export async function runAgent({
       steps: maxSteps,
     };
   } finally {
-    // On success: detach only, leave this profile's Chrome window open
-    // so the user can see/use the result (next run reconnects to it).
-    // On failure: close ONLY this profile's automation Chrome so its
-    // launcher lock does not poison the next attempt. Other profiles
-    // and the user's normal Chrome are never touched.
+    // NEVER close this profile's automation Chrome — not on success,
+    // not on failure. Leave the window open so the user can inspect
+    // the page / finish manually / resume; the next Run Agent
+    // reconnects to it (DevToolsActivePort). Only detach Stagehand
+    // and the CDP connection. Other profiles and the user's normal
+    // Chrome are never touched.
     try { await stagehand?.close(); } catch {}
-    if (succeeded) {
-      try { await browser.disconnect(); } catch {}
-    } else {
-      log("Closing this profile's automation Chrome after the failure (other profiles untouched)…");
-      try { await browser.close(); } catch {}
-      killLauncherChrome(launcherDir, log);
-    }
+    try { await browser.disconnect(); } catch {}
+    log("Chrome window left open for this profile (inspect/resume yahi se; next Run Agent isi window se reconnect karega). Other profiles untouched.");
     onState("idle");
   }
 }

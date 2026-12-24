@@ -15,10 +15,7 @@ contextBridge.exposeInMainWorld("api", {
   runAgent: (data) => ipcRenderer.invoke("run-agent", data),
   stopAgent: () => ipcRenderer.invoke("stop-agent"),
   resumeAgent: () => ipcRenderer.invoke("resume-agent"),
-  agentApprovalResponse: (data) =>
-    ipcRenderer.invoke("agent-approval-response", data),
   onAgentLog: (cb) => ipcRenderer.on("agent-log", (_e, p) => cb(p)),
   onAgentState: (cb) => ipcRenderer.on("agent-state", (_e, p) => cb(p)),
-  onAgentApproval: (cb) => ipcRenderer.on("agent-approval", (_e, p) => cb(p)),
   onAgentDone: (cb) => ipcRenderer.on("agent-done", (_e, p) => cb(p)),
 });

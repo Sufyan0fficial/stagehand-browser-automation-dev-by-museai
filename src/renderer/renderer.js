@@ -2,7 +2,7 @@
 // Profiles: Open (disabled "Opened" while open), Remove (portal-only),
 // Removed tab + Recover. Agent: global instruction, optional per-profile
 // instruction (wins over global), per-profile location / primary
-// location / note fields, Run Agent with live log, stop/resume, approval.
+// location / note fields, Run Agent with live log, stop/resume. No approval prompts — assigned task has full approval.
 let profiles = [];
 let removedProfiles = [];
 let tab = "profiles";
@@ -363,14 +363,6 @@ $("resume-agent").onclick = async () => {
   $("resume-agent").classList.add("hidden");
   agentPaused = false;
 };
-$("approval-yes").onclick = async () => {
-  $("approval-bar").classList.add("hidden");
-  await window.api.agentApprovalResponse({ approved: true });
-};
-$("approval-no").onclick = async () => {
-  $("approval-bar").classList.add("hidden");
-  await window.api.agentApprovalResponse({ approved: false });
-};
 
 window.api.onAgentLog(({ line }) => appendLog(line));
 window.api.onAgentState(({ state }) => {
@@ -380,10 +372,7 @@ window.api.onAgentState(({ state }) => {
     state === "paused" ? "Paused — do the manual step in Chrome, then Resume."
     : state === "running" ? "Running…" : "";
 });
-window.api.onAgentApproval(({ actionText }) => {
-  $("approval-text").textContent = `Agent wants to: ${actionText} — approve?`;
-  $("approval-bar").classList.remove("hidden");
-});
+
 window.api.onAgentDone((r) => {
   appendLog(`■ ${r.status}${r.summary ? ": " + r.summary : ""}`);
   if (r.output) appendLog(`Output:\n${r.output}`);

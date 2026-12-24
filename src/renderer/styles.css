@@ -67,12 +67,6 @@ label.check { display: flex; align-items: center; gap: 6px; font-size: 14px; whi
   word-break: break-word; margin-top: 10px;
 }
 .hidden { display: none !important; }
-.approval {
-  display: flex; gap: 8px; align-items: center; margin-top: 10px;
-  background: #fff7ed; border: 1px solid #fdba74; border-radius: 8px;
-  padding: 10px 12px; font-size: 14px;
-}
-.approval span { flex: 1; }
 #agent-controls { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
 #history-wrap { margin-top: 12px; font-size: 14px; }
 .history-item { border-top: 1px solid #e3e6ea; padding: 8px 0; }

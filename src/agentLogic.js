@@ -35,13 +35,11 @@ export function applyProfileFields(profileFields, profileDir, patch) {
   return next;
 }
 
-const DESTRUCTIVE_RE =
-  /\b(submit|pay|payment|purchase|buy|checkout|delete|remove account|send|post|publish|confirm order|place order|transfer|withdraw)\b/i;
-
-/** Heuristic: does this planned action need user approval first? */
-export function needsApproval(actionText) {
-  return DESTRUCTIVE_RE.test(String(actionText || ""));
-}
+// NOTE: No approval gating. The user assigning a task (global or
+// per-profile) is full approval for every action inside that task —
+// scroll, submit, send, post, etc. The agent executes autonomously.
+// The only pause is need_user for CAPTCHA/OTP/2FA/password, which the
+// user must do manually; that is not an approval prompt.
 
 export function buildPlannerPrompt({ instruction, profile, fields, history, page }) {
   const context = [
@@ -71,6 +69,7 @@ export function buildPlannerPrompt({ instruction, profile, fields, history, page
     '{"action":"done","output":"result text if the task asked for output, otherwise empty string","summary":"what was accomplished","reason":"..."} — task complete',
     "",
     "Rules: Perform the actions the task requires even if it asks for no output.",
+    "The user has fully approved this assigned task: never ask for approval or confirmation for any action inside it (scrolling, submitting, sending, posting, etc.). Just do it.",
     "If a CAPTCHA, OTP, 2FA or login password is required and not provided in the task, use need_user.",
     "Never invent credentials or personal data not given in the task/context.",
     "If the task is already complete, reply done immediately.",
@@ -193,6 +192,38 @@ export function isQuotaError(err) {
   if (err.status === 429 || err.code === 429) return true;
   const msg = String(err.message || err);
   return /\b429\b|RESOURCE_EXHAUSTED|quota|rate.?limit/i.test(msg);
+}
+
+/**
+ * Is this a transient Gemini service error (503 high demand, 500,
+ * UNAVAILABLE, overloaded)? These are temporary and model-specific:
+ * retrying after a short wait and/or switching model usually works,
+ * unlike quota (429) where the model is done for the day. A 503 must
+ * never kill the run outright (user hit exactly this 2026-12-25).
+ */
+export function isTransientError(err) {
+  if (!err) return false;
+  const status = err.status ?? err.code;
+  if ([500, 502, 503, 504].includes(status)) return true;
+  const msg = String(err.message || err);
+  return /\b(500|502|503|504)\b|UNAVAILABLE|high demand|overloaded|temporarily unavailable|internal error|try again later/i.test(msg);
+}
+
+/** Backoff waits (ms) for consecutive transient failures. */
+export const TRANSIENT_BACKOFF_MS = [5000, 15000, 30000];
+
+/**
+ * What to do on the Nth consecutive transient failure (0-based)
+ * within one operation: first wait 5s and retry the SAME model
+ * (spikes are usually seconds long), then wait 15s / 30s and fall
+ * back to the next model (then next key) — high demand is usually
+ * specific to one model, so switching escapes it.
+ * Returns { action: "retry-same" | "advance", delayMs }.
+ */
+export function transientRetryPlan(attempt) {
+  const n = Math.max(0, Number(attempt) || 0);
+  const delayMs = TRANSIENT_BACKOFF_MS[Math.min(n, TRANSIENT_BACKOFF_MS.length - 1)];
+  return { action: n === 0 ? "retry-same" : "advance", delayMs };
 }
 
 /**
