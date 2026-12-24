@@ -29,6 +29,8 @@ import {
   buildPlanPrompt, parsePlan, normalizeAction, TIER0_TYPES,
   originOf, locatorKey, cachePut, cacheRecord, makeWorkflow,
   substituteVariables, createUsageTracker,
+  evaluateGate, gateOutcome, isRpcClosedError, describeAction,
+  buildResumeHistory,
 } from "./hybridLogic.js";
 import { connectPlaywright, createDeterministicExecutor } from "./playwrightExecutor.js";
 
@@ -290,7 +292,7 @@ export async function runAgent({
   }
 
   let stagehand = null;
-  const history = [];
+  let history = [];
   const extracted = [];
   try {
     if (keys.length) {
@@ -319,14 +321,52 @@ export async function runAgent({
       : `Max steps: ${maxSteps} (safety limit — infinite loop aur API quota burn se bachao ke liye; AI panel se barha sakte ho, 0 = unlimited).`);
     onState("running");
 
-    const pages = await browser.context.pages();
-    const page = pages[0] || (await browser.context.newPage());
+    let pages = await browser.context.pages();
+    let page = pages[0] || (await browser.context.newPage());
     try { await browser.context.setActivePage(page); } catch {}
 
 
     // ---- Hybrid execution: planner-once + Router + tiers ----
-    const pw = await connectPlaywright(cdpUrl, log);
-    const executor = createDeterministicExecutor({ page, pwPage: pw?.page, log });
+    let pw = await connectPlaywright(cdpUrl, log);
+    let executor = createDeterministicExecutor({ page, pwPage: pw?.page, log });
+
+    // "RPC client is closed": Stagehand's CDP connection died mid-run
+    // (Chrome itself is usually still open). Reconnect Stagehand +
+    // Playwright to the SAME CDP session and retry the failed action
+    // once — never restart the whole task (that duplicates actions
+    // already done and burns quota).
+    async function reconnectStagehand(reason) {
+      log(`⚠ Browser connection lost (${reason}) — reconnecting Stagehand to the same Chrome session (${cdpUrl})…`);
+      try { await stagehand?.close(); } catch {}
+      stagehand = null;
+      try {
+        browser = await localBrowser.connect({ cdpUrl });
+      } catch (e) {
+        log(`CDP reconnect failed (${e.message}); keeping existing browser handle.`);
+      }
+      pages = await browser.context.pages();
+      page = pages[0] || (await browser.context.newPage());
+      try { await browser.context.setActivePage(page); } catch {}
+      if (keys.length) {
+        const c0 = currentCreds();
+        stagehand = await Stagehand.create({
+          browser,
+          model: { modelName: `google/${c0.model}`, apiKey: c0.apiKey },
+        });
+      }
+      pw = await connectPlaywright(cdpUrl, log);
+      executor = createDeterministicExecutor({ page, pwPage: pw?.page, log });
+      log("✓ Reconnected to the same Chrome session — retrying the failed action, completed steps will not repeat.");
+    }
+    async function withRpcRetry(label, fn) {
+      try {
+        return await fn();
+      } catch (e) {
+        if (!isRpcClosedError(e)) throw e;
+        await reconnectStagehand(`${label}: ${e.message}`);
+        return fn();
+      }
+    }
     const recorded = [];
 
     async function tier1Act(instr) {
@@ -377,6 +417,7 @@ export async function runAgent({
           recorded.push(action);
           return r;
         } catch (e) {
+          if (isRpcClosedError(e)) throw e; // connection died: reconnect+retry, not AI repair
           if (key && cache[key]) updateCache(cacheRecord(cache, key, false));
           log(`${stepLabel} [Tier0] ✗ ${e.message} — escalating to Tier1 Stagehand (AI repair)…`);
           const instr = action.type === "type"
@@ -411,7 +452,11 @@ export async function runAgent({
         const st = await pageState(page);
         const reply = await withFallback("decision", (c) => askGemini({
           apiKey: c.apiKey, model: c.model,
-          prompt: `Task: ${instruction}\nPage: ${st.url}\nText:\n${st.text}\nQuestion: ${action.question}\nReply ONLY JSON {"answer":"...","output":"..."}`,
+          prompt: `Task: ${instruction}\nPage: ${st.url}\nText:\n${st.text}\n` +
+            (extracted.length ? `Data extracted so far:\n${extracted.slice(-3).join("\n").slice(0, 2000)}\n` : "") +
+            `Question: ${action.question}\n` +
+            (action.expect ? `Answer exactly "${action.expect}" if that is correct, otherwise give the correct short answer.\n` : "") +
+            `Reply ONLY JSON {"answer":"...","output":"..."}`,
         }));
         extracted.push(reply);
         log(`  Decision: ${String(reply).slice(0, 300)}`);
@@ -430,19 +475,63 @@ export async function runAgent({
       throw new Error(`Router: unsupported action ${action.type}`);
     }
 
+    // Indexed router loop. Decision actions are GATES: the answer is
+    // evaluated deterministically against `expect`; on failure the
+    // plan stops (or retries from an earlier step, bounded) and later
+    // actions NEVER run. A failed action throws with the completed
+    // steps attached so the caller can resume, not restart.
     async function runActions(actions, label) {
+      const list = (actions || []).map(normalizeAction).filter(Boolean);
+      const completed = [];
+      const gateRetries = {};
       let steps = 0;
-      for (const raw of actions) {
-        const action = normalizeAction(raw);
-        if (!action) continue;
+      let i = 0;
+      while (i < list.length) {
+        const action = list[i];
         if (maxSteps !== 0 && steps >= maxSteps) break;
         steps += 1;
+        const stepLabel = `${label} ${i + 1}:`;
         if (action.type === "done") {
-          return { done: true, steps, output: action.output, summary: action.summary };
+          return { done: true, steps, completed, output: action.output, summary: action.summary };
         }
-        await executeRouted(action, `${label} ${steps}:`);
+        let result;
+        try {
+          result = await withRpcRetry(stepLabel, () => executeRouted(action, stepLabel));
+        } catch (e) {
+          e.completedSteps = completed;
+          e.failedStepLabel = describeAction(action, i + 1);
+          e.partialExecution = completed.length > 0;
+          throw e;
+        }
+        completed.push(describeAction(action, i + 1));
+
+        if (action.type === "decision") {
+          const gate = evaluateGate(action, result?.data);
+          const outcome = gateOutcome(action, gate.passed, gateRetries[i] || 0);
+          if (gate.passed) {
+            log(`${stepLabel} [Gate ✓ PASS] answer "${gate.answer}" matches expect "${gate.expect || "yes"}" — proceeding.`);
+          } else {
+            log(`${stepLabel} [Gate ✗ FAIL] answer "${gate.answer}" ≠ expect "${gate.expect || "yes"}"` +
+              (action.failMessage ? ` — ${action.failMessage}` : ""));
+          }
+          if (outcome.action === "stop") {
+            const summary = action.failMessage ||
+              `Gate failed at step ${i + 1}: "${action.question}" answered "${gate.answer}", expected "${gate.expect || "yes"}"` +
+              (outcome.exhausted ? ` (retries exhausted: ${action.maxRetries})` : "") +
+              `. Plan stopped — later actions were NOT executed.`;
+            log(`⛔ ${summary}`);
+            return { done: false, gateStopped: true, steps, completed, output: "", summary };
+          }
+          if (outcome.action === "goto") {
+            gateRetries[i] = (gateRetries[i] || 0) + 1;
+            log(`${stepLabel} [Gate] ${gate.passed ? "branching" : `retry ${gateRetries[i]}/${action.maxRetries}`} → back to step ${outcome.stepIndex + 1}.`);
+            i = Math.min(Math.max(outcome.stepIndex, 0), list.length - 1);
+            continue;
+          }
+        }
+        i += 1;
       }
-      return { done: false, steps, output: "", summary: "" };
+      return { done: false, steps, completed, output: "", summary: "" };
     }
 
     // Replay mode: recorded workflow, zero AI unless a step breaks.
@@ -451,7 +540,7 @@ export async function runAgent({
       const r = await runActions(substituteVariables(workflow.actions, variables), "Replay");
       log(usage.summary());
       return {
-        status: "done", steps: r.steps, usage: usage.usage,
+        status: r.gateStopped ? "gate_stopped" : "done", steps: r.steps, usage: usage.usage,
         output: [r.output, ...extracted].filter(Boolean).join("\n"),
         summary: r.summary || `Workflow replayed: ${workflow.name}`,
       };
@@ -471,10 +560,18 @@ export async function runAgent({
           log(`Plan: ${plan.length} actions (${plan.map((a) => a.type).join(", ")})`);
           const r = await runActions(plan, "Plan");
           log(usage.summary());
+          if (r.gateStopped) {
+            // Gate said stop: task is intentionally NOT continued, no
+            // step-loop fallback, no workflow recorded as success.
+            return {
+              status: "gate_stopped", steps: r.steps, usage: usage.usage,
+              output: extracted.join("\n"), summary: r.summary,
+            };
+          }
           const wf = recorded.length ? makeWorkflow({ instruction, actions: recorded }) : null;
           if (wf) log(`💾 Workflow recorded globally: "${wf.name}" (${wf.actions.length} actions) — replay zero-AI on any profile.`);
           return {
-            status: r.done ? "done" : "done", steps: r.steps, usage: usage.usage,
+            status: "done", steps: r.steps, usage: usage.usage,
             workflow: wf,
             output: [r.output, ...extracted].filter(Boolean).join("\n"),
             summary: r.summary || "Plan executed.",
@@ -483,7 +580,17 @@ export async function runAgent({
         log("Planner-once reply not a valid plan — falling back to step-by-step loop.");
       } catch (e) {
         if (control.stopped) throw e;
-        log(`Hybrid plan execution failed (${e.message}) — falling back to step-by-step loop.`);
+        // Quota/503 already exhausted the whole model+key chain in
+        // withFallback; the step loop would only burn more calls.
+        if (/quota khatam|high demand.*saaray models/.test(e.message || "")) throw e;
+        if (e.partialExecution) {
+          // Resume from the failure point with completed steps marked
+          // done — NEVER restart the task from step 1.
+          history = buildResumeHistory(e.completedSteps, e.failedStepLabel, e.message);
+          log(`Hybrid plan failed at ${e.failedStepLabel} (${e.message}) — resuming in step-by-step loop from there; ${e.completedSteps.length} completed step(s) will not repeat.`);
+        } else {
+          log(`Hybrid plan execution failed before any action completed (${e.message}) — falling back to step-by-step loop.`);
+        }
       }
     }
 
@@ -526,7 +633,7 @@ export async function runAgent({
       }
 
       if (plan.action === "goto") {
-        if (!/^https?:\/\//i.test(plan.url)) {
+        if (!/^(https?|chrome-extension|chrome):\/\//i.test(plan.url)) {
           history.push(`Rejected invalid URL: ${plan.url}`);
           continue;
         }
@@ -538,10 +645,10 @@ export async function runAgent({
 
       if (plan.action === "act") {
         // Full approval: assigned task executes autonomously, no prompts.
-        const result = await withFallback("act", (c) =>
+        const result = await withRpcRetry(`Step ${step} act`, () => withFallback("act", (c) =>
           stagehand.act(plan.instruction, {
             model: { modelName: `google/${c.model}`, apiKey: c.apiKey },
-          }));
+          })));
         const ok = result?.success !== false;
         log(ok ? `  ✓ ${plan.instruction}` : `  ✗ failed: ${plan.instruction}`);
         history.push(`${ok ? "Did" : "Tried but failed"}: ${plan.instruction}`);
@@ -550,10 +657,10 @@ export async function runAgent({
       }
 
       if (plan.action === "extract") {
-        const result = await withFallback("extract", (c) =>
+        const result = await withRpcRetry(`Step ${step} extract`, () => withFallback("extract", (c) =>
           stagehand.extract(plan.instruction, {
             model: { modelName: `google/${c.model}`, apiKey: c.apiKey },
-          }));
+          })));
         const data =
           typeof result?.data === "string"
             ? result.data

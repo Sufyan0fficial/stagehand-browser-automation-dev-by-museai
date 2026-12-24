@@ -14,11 +14,50 @@ export const ACTION_TYPES = [
 // Actions Playwright/deterministic executor can do with no AI call.
 export const TIER0_TYPES = ["navigate", "scroll", "click", "type", "wait", "read", "screenshot"];
 
+// Decision gates: a decision action is NOT just a question whose
+// answer gets logged — it controls the plan. Schema:
+// {type:"decision", question, expect:"yes",
+//  onPass:"continue"|{action:"goto_step",step:N},
+//  onFail:"stop"|{action:"retry_from_step",step:N,maxRetries:2},
+//  failMessage:"..."}
+// `expect` is the answer that allows the plan to proceed. onFail
+// defaults to "stop": a failed gate must never silently continue
+// (2026-12-25: "VPN not connected -> do not proceed to Facebook" was
+// decided correctly, then the linear router proceeded anyway).
+function parseBranch(spec, fallbackAction) {
+  if (spec == null || spec === "") return { action: fallbackAction, step: 0, maxRetries: null };
+  if (typeof spec === "object") {
+    const a = String(spec.action || spec.type || fallbackAction).toLowerCase();
+    return {
+      action: a.includes("retry") ? "retry" : a.includes("goto") ? "goto" : a,
+      step: Math.max(0, Math.floor(Number(spec.step ?? spec.gotoStep ?? spec.retryFromStep) || 0)),
+      maxRetries: spec.maxRetries == null ? null : Number(spec.maxRetries),
+    };
+  }
+  const a = String(spec).toLowerCase().trim();
+  if (a === "continue" || a === "proceed") return { action: "continue", step: 0, maxRetries: null };
+  if (a === "stop" || a === "abort" || a === "halt") return { action: "stop", step: 0, maxRetries: null };
+  if (a.includes("retry")) return { action: "retry", step: 0, maxRetries: null };
+  if (a.includes("goto")) return { action: "goto", step: 0, maxRetries: null };
+  return { action: fallbackAction, step: 0, maxRetries: null };
+}
+
 export function normalizeAction(raw = {}) {
   const type = String(raw.type || raw.action || "").toLowerCase()
     .replace("goto", "navigate").replace("fill", "type");
   if (!ACTION_TYPES.includes(type)) return null;
   const s = (v) => (typeof v === "string" ? v : v == null ? "" : String(v));
+  // Accept both planner shape (onFail:{...}) and our own recorded
+  // flat shape (onFailAction/onFailStep) so workflow replay keeps gates.
+  const onPass = parseBranch(raw.onPass ?? raw.on_pass ??
+    (raw.onPassAction ? { action: raw.onPassAction, step: raw.onPassStep } : undefined), "continue");
+  const onFail = parseBranch(raw.onFail ?? raw.on_fail ??
+    (raw.onFailAction ? { action: raw.onFailAction, step: raw.onFailStep } : undefined), "stop");
+  const failStep = onFail.step ||
+    Math.max(0, Math.floor(Number(raw.retryFromStep ?? raw.retry_from_step ?? raw.gotoStep ?? raw.goto_step) || 0));
+  const passStep = onPass.step ||
+    Math.max(0, Math.floor(Number(raw.onPassStep ?? raw.passStep) || 0));
+  const retriesRaw = raw.maxRetries ?? raw.max_retries ?? onFail.maxRetries;
   return {
     type,
     url: s(raw.url),
@@ -35,7 +74,119 @@ export function normalizeAction(raw = {}) {
     output: s(raw.output),
     summary: s(raw.summary),
     message: s(raw.message),
+    // Gate fields (decision actions; harmless defaults elsewhere).
+    expect: s(raw.expect ?? raw.expected),
+    onPassAction: onPass.action,
+    onPassStep: passStep,
+    onFailAction: onFail.action,
+    onFailStep: failStep,
+    failMessage: s(raw.failMessage ?? raw.fail_message),
+    maxRetries: Math.min(5, Math.max(0,
+      retriesRaw == null || !Number.isFinite(Number(retriesRaw)) ? 2 : Math.floor(Number(retriesRaw)))),
   };
+}
+
+const normText = (v) => String(v ?? "").toLowerCase().replace(/\s+/g, " ").trim()
+  .replace(/[.!]+$/, "");
+const YES_WORDS = ["yes", "true", "pass", "passed", "ok", "connected", "proceed"];
+const NO_WORDS = ["no", "false", "fail", "failed", "not connected", "stop"];
+
+/** Pull the answer out of a decision reply (JSON or plain text). */
+export function decisionAnswer(reply) {
+  const text = String(reply ?? "");
+  const match = text.match(/\{[\s\S]*\}/);
+  if (match) {
+    try {
+      const obj = JSON.parse(match[0]);
+      if (obj && (obj.answer != null || obj.result != null || obj.pass != null)) {
+        if (typeof obj.pass === "boolean") return obj.pass ? "yes" : "no";
+        return String(obj.answer ?? obj.result);
+      }
+    } catch { /* fall through to plain text */ }
+  }
+  return text.trim();
+}
+
+/**
+ * Deterministically evaluate a gate: does the decision answer match
+ * what the plan expected in order to proceed? No extra AI call.
+ * Returns { passed, answer, expect }.
+ */
+export function evaluateGate(action, reply) {
+  const answer = decisionAnswer(reply);
+  const expect = String(action?.expect || "").trim();
+  if (!expect) {
+    // Legacy decision with no expect: only an explicit yes/pass
+    // proceeds; anything else is treated as a failed gate (stop),
+    // never as silent permission to continue.
+    return { passed: YES_WORDS.includes(normText(answer)), answer, expect };
+  }
+  const a = normText(answer);
+  const e = normText(expect);
+  let passed;
+  if (e.startsWith("not ") || e.startsWith("!=") || e.startsWith("no ")) {
+    const banned = e.replace(/^(not|!=|no)\s+/, "");
+    passed = banned === "yes" ? NO_WORDS.includes(a) : !a.includes(banned);
+  } else if (YES_WORDS.includes(e)) {
+    passed = YES_WORDS.includes(a) || a.startsWith("yes");
+  } else if (NO_WORDS.includes(e)) {
+    passed = NO_WORDS.includes(a) || a.startsWith("no");
+  } else if (/^-?\d+(\.\d+)?$/.test(e) && /^-?\d+(\.\d+)?$/.test(a)) {
+    passed = Number(a) === Number(e);
+  } else {
+    passed = a === e || a.includes(e) || (a.length > 2 && e.includes(a));
+  }
+  return { passed, answer, expect };
+}
+
+/**
+ * What the router does after a gate. retriesUsed counts previous
+ * retries of THIS gate. Returns { action: continue|stop|goto,
+ * stepIndex (0-based, for goto), exhausted }.
+ */
+export function gateOutcome(action, passed, retriesUsed = 0) {
+  if (passed) {
+    if (action.onPassAction === "goto" && action.onPassStep > 0)
+      return { action: "goto", stepIndex: action.onPassStep - 1, exhausted: false };
+    return { action: "continue", stepIndex: -1, exhausted: false };
+  }
+  const wantsRetry = action.onFailAction === "retry" || action.onFailAction === "goto";
+  if (wantsRetry && retriesUsed < (action.maxRetries ?? 2)) {
+    const step = action.onFailStep > 0 ? action.onFailStep : 1;
+    return { action: "goto", stepIndex: step - 1, exhausted: false };
+  }
+  return { action: "stop", stepIndex: -1, exhausted: wantsRetry };
+}
+
+/** Stagehand/CDP connection died mid-run (not a task failure). */
+export function isRpcClosedError(e) {
+  return /rpc client is closed|websocket.*(closed|not open)|connection closed|target closed|session closed|browser has been closed|protocol error.*closed/i
+    .test(String(e?.message || e || ""));
+}
+
+export function isExtensionUrl(url) {
+  return /^chrome-extension:\/\//i.test(String(url || ""));
+}
+
+/** Short human description of an action, for resume context/logs. */
+export function describeAction(action, stepNumber) {
+  const a = action || {};
+  const detail = a.instruction || a.question || a.url || a.name || a.message || "";
+  return `Plan step ${stepNumber}: ${a.type}${detail ? ` — ${String(detail).slice(0, 160)}` : ""}`;
+}
+
+/**
+ * History seed for resuming in the step-by-step loop after a hybrid
+ * plan fails part-way: completed steps are DONE and must not repeat.
+ */
+export function buildResumeHistory(completed, failedLabel, errorMessage) {
+  return [
+    ...(completed || []).map((c) => `COMPLETED (do not repeat): ${c}`),
+    `The structured plan failed at ${failedLabel}: ${errorMessage}. ` +
+    `Resume the SAME task from that point on the current page. ` +
+    `Do NOT restart from the beginning and do NOT repeat completed steps. ` +
+    `If a condition in the task says stop/do-not-proceed, obey it and reply done with that summary instead of continuing.`,
+  ];
 }
 
 /** Parse planner-once reply: {"actions":[...]} or a bare array. */
@@ -68,9 +219,12 @@ export function buildPlanPrompt({ instruction, profile, fields, page }) {
     "Use AI actions ONLY when the page structure is unknown or a judgement is needed:",
     '{"type":"act","instruction":"one concrete UI action"} — Stagehand finds the element',
     '{"type":"extract","instruction":"data to read"}',
-    '{"type":"decision","question":"what to decide from page content"}',
+    '{"type":"decision","question":"yes/no question","expect":"yes","onFail":{"action":"stop"},"failMessage":"why stopping"} — a GATE, see below',
     '{"type":"need_user","message":"CAPTCHA/OTP/2FA/password the user must do"}',
     '{"type":"done","output":"result if asked, else empty","summary":"what was accomplished"}',
+    "CONDITIONAL GATES (critical): whenever the task contains a condition — \"if X then do not proceed / stop / only continue if / verify before / retry until\" — you MUST emit a decision GATE at that point, never a plain decision. The router enforces it deterministically: if the answer does not match \"expect\", the plan stops or retries and later actions do NOT run.",
+    'Gate fields: "expect" = the exact answer that allows proceeding (prefer "yes"/"no" and phrase the question so the proceeding answer is clear); "onFail" = {"action":"stop"} OR {"action":"retry_from_step","step":N,"maxRetries":2} where N is the 1-based number of the earlier action to retry from (actions are numbered from 1 in plan order); "failMessage" = clear reason. Example — task says connect VPN, verify location is not Pakistan, if still Pakistan retry VPN and do not open Facebook: ... {"type":"extract","instruction":"detected city, region, country"}, {"type":"decision","question":"Is the detected country different from Pakistan (VPN connected)?","expect":"yes","onFail":{"action":"retry_from_step","step":1,"maxRetries":2},"failMessage":"VPN not connected (still Pakistan) — not proceeding"}, then the Facebook actions AFTER the gate.',
+    "Extension pages: navigate may use a chrome-extension:// URL when the task names an extension popup.",
     "End with done. Never invent credentials/data not in the task.",
     "The user fully approved this assigned task; never ask approval.",
     "",

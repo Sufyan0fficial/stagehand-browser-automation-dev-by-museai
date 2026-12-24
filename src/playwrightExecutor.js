@@ -89,7 +89,12 @@ export function createDeterministicExecutor({ page, pwPage = null, log = () => {
   async function execute(action) {
     switch (action.type) {
       case "navigate": {
-        if (!/^https?:\/\//i.test(action.url)) throw new Error(`Invalid URL: ${action.url}`);
+        // chrome-extension:// popup pages are legitimate Tier-0
+        // navigations over CDP (old automation opened the PIA popup
+        // exactly this way); rejecting them wasted a Tier-1 AI repair
+        // call on every VPN task. chrome:// pages likewise.
+        if (!/^(https?|chrome-extension|chrome):\/\//i.test(action.url))
+          throw new Error(`Invalid URL: ${action.url}`);
         const target = pwPage || page;
         await target.goto(action.url).catch((e) => log(`Navigation note: ${e.message}`));
         await sleep(1200);

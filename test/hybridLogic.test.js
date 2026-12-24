@@ -60,3 +60,83 @@ test("usage tracker counts tiers and savings", () => {
   assert.equal(u.savedEstimate(), 6);
   assert.match(u.summary(), /API calls: 2/);
 });
+
+import {
+  evaluateGate, gateOutcome, isRpcClosedError, isExtensionUrl,
+  buildResumeHistory, buildPlanPrompt,
+} from "../src/hybridLogic.js";
+
+test("gate: VPN decision fail stops, pass proceeds (user log regression)", () => {
+  const gate = normalizeAction({
+    type: "decision",
+    question: "Is the detected country different from Pakistan (VPN connected)?",
+    expect: "yes",
+    onFail: { action: "retry_from_step", step: 1, maxRetries: 2 },
+    failMessage: "VPN not connected — not proceeding",
+  });
+  // Extract said Pakistan, decision answered No -> gate must FAIL.
+  const fail = evaluateGate(gate, '{"answer":"No","output":"country is Pakistan"}');
+  assert.equal(fail.passed, false);
+  // Retry branch back to step 1 while retries remain...
+  assert.deepEqual(gateOutcome(gate, false, 0), { action: "goto", stepIndex: 0, exhausted: false });
+  assert.deepEqual(gateOutcome(gate, false, 1), { action: "goto", stepIndex: 0, exhausted: false });
+  // ...then STOP (never continue to Facebook) once exhausted.
+  assert.deepEqual(gateOutcome(gate, false, 2), { action: "stop", stepIndex: -1, exhausted: true });
+  // VPN connected -> pass -> continue.
+  const pass = evaluateGate(gate, '{"answer":"Yes"}');
+  assert.equal(pass.passed, true);
+  assert.equal(gateOutcome(gate, true, 0).action, "continue");
+});
+
+test("gate defaults: no onFail means stop; expect variants", () => {
+  const stopGate = normalizeAction({ type: "decision", question: "Is country Pakistan?", expect: "no" });
+  assert.equal(stopGate.onFailAction, "stop");
+  assert.equal(evaluateGate(stopGate, '{"answer":"Yes"}').passed, false);
+  assert.equal(gateOutcome(stopGate, false, 0).action, "stop");
+  assert.equal(evaluateGate(stopGate, '{"answer":"No"}').passed, true);
+  // Legacy decision without expect: only explicit yes proceeds.
+  const legacy = normalizeAction({ type: "decision", question: "Proceed?" });
+  assert.equal(evaluateGate(legacy, '{"answer":"Yes, stop and retry"}').passed, false);
+  assert.equal(evaluateGate(legacy, '{"answer":"yes"}').passed, true);
+  // String expect / negation.
+  const city = normalizeAction({ type: "decision", question: "City?", expect: "not Lala Musa" });
+  assert.equal(evaluateGate(city, '{"answer":"Lala Musa"}').passed, false);
+  assert.equal(evaluateGate(city, '{"answer":"Austin"}').passed, true);
+});
+
+test("planner prompt demands gates for conditional instructions", () => {
+  const prompt = buildPlanPrompt({
+    instruction: "Connect VPN, verify not Pakistan, if still Pakistan do not open Facebook",
+    profile: { name: "USA15" }, fields: {}, page: { url: "about:blank", title: "", text: "" },
+  });
+  assert.match(prompt, /CONDITIONAL GATES/);
+  assert.match(prompt, /retry_from_step/);
+  assert.match(prompt, /later actions do NOT run/);
+});
+
+test("rpc-closed detection + extension urls + resume history", () => {
+  assert.equal(isRpcClosedError(new Error("RPC client is closed")), true);
+  assert.equal(isRpcClosedError(new Error("Element not found")), false);
+  assert.equal(isExtensionUrl("chrome-extension://abc/popup.html"), true);
+  assert.equal(isExtensionUrl("https://facebook.com"), false);
+  const history = buildResumeHistory(
+    ["Plan step 1: navigate — chrome-extension://x/popup.html", "Plan step 9: navigate — https://www.facebook.com"],
+    "Plan step 21: act — like a post", "RPC client is closed");
+  assert.match(history[0], /COMPLETED \(do not repeat\)/);
+  assert.match(history.at(-1), /Do NOT restart/);
+  assert.match(history.at(-1), /Plan step 21/);
+});
+
+test("gate survives workflow record/replay normalization round-trip", () => {
+  const recorded = normalizeAction({
+    type: "decision", question: "VPN connected?", expect: "yes",
+    onFail: { action: "retry_from_step", step: 1, maxRetries: 2 },
+    failMessage: "VPN not connected",
+  });
+  const replayed = normalizeAction(recorded);
+  assert.equal(replayed.onFailAction, "retry");
+  assert.equal(replayed.onFailStep, 1);
+  assert.equal(replayed.maxRetries, 2);
+  assert.equal(replayed.expect, "yes");
+  assert.equal(replayed.failMessage, "VPN not connected");
+});

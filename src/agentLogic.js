@@ -87,6 +87,7 @@ export function buildPlannerPrompt({ instruction, profile, fields, history, page
     "",
     "Rules: Perform the actions the task requires even if it asks for no output.",
     "The user has fully approved this assigned task: never ask for approval or confirmation for any action inside it (scrolling, submitting, sending, posting, etc.). Just do it.",
+    "CONDITIONS ARE HARD GATES: if the task says do not proceed / stop / only continue if some condition holds (e.g. VPN location must not be Pakistan before opening Facebook) and the current page/history shows the condition FAILS, reply done immediately with a summary saying the gate failed — never continue to the next part of the task.",
     "If a CAPTCHA, OTP, 2FA or login password is required and not provided in the task, use need_user.",
     "Never invent credentials or personal data not given in the task/context.",
     "If the task is already complete, reply done immediately.",
