@@ -272,6 +272,41 @@ $("gemini-model").onchange = () => {
   updateModelHint();
 };
 
+
+// Saved Gemini keys: masked only (Key #n ••••last4), add/remove.
+// Plaintext never reaches the renderer.
+let geminiKeys = [];
+function renderKeys() {
+  const wrap = $("gemini-keys");
+  wrap.innerHTML = "";
+  if (!geminiKeys.length) {
+    wrap.append(el("p", "muted small", "No Gemini API key saved yet — neeche add karo."));
+    return;
+  }
+  for (const k of geminiKeys) {
+    const row = el("div", "settings-row");
+    row.append(el("span", "small", `🔑 Key #${k.n}  ••••${k.hint}`));
+    const rm = el("button", "remove", "Remove");
+    rm.onclick = async () => {
+      const res = await window.api.removeGeminiKey({ id: k.id });
+      geminiKeys = res.geminiKeys || [];
+      renderKeys();
+    };
+    row.append(rm);
+    wrap.append(row);
+  }
+}
+$("add-gemini-key").onclick = async () => {
+  const v = $("gemini-key").value.trim();
+  if (!v) return;
+  const res = await window.api.addGeminiKey({ apiKey: v });
+  $("gemini-key").value = "";
+  geminiKeys = res.geminiKeys || [];
+  renderKeys();
+  $("agent-settings-status").textContent = res.added
+    ? `Key #${geminiKeys.length} saved ✓ (encrypted)` : "Ye key pehle se saved hai";
+};
+
 let lastSignature = "";
 let settingsLoaded = false;
 async function refresh() {
@@ -284,8 +319,14 @@ async function refresh() {
     $("global-instruction").value = state.globalInstruction || "";
     buildModelDropdown(state.geminiModelGroups, state.geminiModel || "gemini-3.5-flash-lite");
     $("agent-max-steps").value = state.agentMaxSteps || 25;
+    geminiKeys = state.geminiKeys || [];
+    renderKeys();
     $("agent-settings-status").textContent = state.hasGeminiKey
-      ? "Gemini key saved ✓" : "No Gemini key saved yet";
+      ? `${geminiKeys.length} Gemini key(s) saved ✓` : "No Gemini key saved yet";
+  }
+  if (JSON.stringify(state.geminiKeys || []) !== JSON.stringify(geminiKeys)) {
+    geminiKeys = state.geminiKeys || [];
+    renderKeys();
   }
   renderHistory(state.runHistory);
   const signature = JSON.stringify(
@@ -305,13 +346,13 @@ $("save-agent-settings").onclick = async () => {
     instruction: $("global-instruction").value,
   });
   const res = await window.api.saveGeminiSettings({
-    apiKey: $("gemini-key").value,
     model: selectedModel(),
     maxSteps: Number($("agent-max-steps").value),
   });
-  $("gemini-key").value = "";
+  geminiKeys = res.geminiKeys || geminiKeys;
+  renderKeys();
   $("agent-settings-status").textContent = res.hasGeminiKey
-    ? "Saved ✓ (key stored encrypted)" : "Saved — but no Gemini key yet";
+    ? "Saved ✓" : "Saved — but no Gemini key yet (Add Key se add karo)";
   lastSignature = "";
   await refresh();
 };

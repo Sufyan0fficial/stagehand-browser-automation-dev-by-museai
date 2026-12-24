@@ -17,8 +17,13 @@
     <label class="field-label" for="global-instruction">Global instruction — used for any profile that has no per-profile instruction</label>
     <textarea id="global-instruction" rows="3"
       placeholder="e.g. Go to example.com, log in is already done, open Settings and turn on email notifications. Output is optional — just perform the actions."></textarea>
+    <div id="gemini-keys"></div>
     <div class="settings-row">
-      <input id="gemini-key" type="password" placeholder="Gemini API key (saved encrypted, local only)" />
+      <input id="gemini-key" type="password" placeholder="Add Gemini API key (saved encrypted, local only)" />
+      <button id="add-gemini-key" class="open">Add Key</button>
+    </div>
+    <p class="muted small">Auto-fallback: ek model ki quota (429) hit ho to agent khud agle model par chala jayega (3.5 Flash Lite 500/day → 3.1 Flash Lite 500/day → 20/day walay models), aur ek key ke saaray models khatam hon to agli API key par switch karke chain dobara shuru karega. <b>Note:</b> quota per Google project hai — extra key tabhi faida degi jab woh <b>doosre project/account</b> ki ho; same project ki keys ek hi quota share karti hain.</p>
+    <div class="settings-row">
       <select id="gemini-model" title="Gemini model"></select>
       <input id="gemini-model-custom" type="text" placeholder="custom model id, e.g. gemini-3.5-flash-lite" title="Custom Gemini model" class="hidden" />
       <input id="agent-max-steps" type="number" min="1" max="100" title="Max agent steps" />

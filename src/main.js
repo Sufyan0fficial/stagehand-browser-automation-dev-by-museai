@@ -38,6 +38,28 @@ function openProfileDirs(userDataDir) {
   return reconcileOpened({ ...detectCache.value, sessionOpened, now });
 }
 
+
+// Multiple Gemini API keys, each encrypted with safeStorage. Renderer
+// only ever sees { id, hint } (last 4 chars) — never plaintext.
+// Quota is per Google project: extra keys help only from a different
+// project/account. Migrates the legacy single key on first use.
+function ensureGeminiKeys(settings) {
+  if (!Array.isArray(settings.geminiApiKeysEnc)) settings.geminiApiKeysEnc = [];
+  if (settings.geminiApiKeyEnc) {
+    const plain = decryptSecret(settings.geminiApiKeyEnc);
+    settings.geminiApiKeysEnc.push({
+      id: `key-${Date.now()}`,
+      enc: settings.geminiApiKeyEnc,
+      hint: plain ? plain.slice(-4) : "????",
+    });
+    settings.geminiApiKeyEnc = "";
+    saveSettings(settings);
+  }
+  return settings.geminiApiKeysEnc;
+}
+const maskedKeys = (settings) =>
+  ensureGeminiKeys(settings).map((k, i) => ({ id: k.id, n: i + 1, hint: k.hint || "????" }));
+
 function createWindow() {
   win = new BrowserWindow({
     width: 900,
@@ -80,7 +102,8 @@ ipcMain.handle("get-state", () => {
     globalInstruction: settings.globalInstruction || "",
     geminiModel: settings.geminiModel || DEFAULT_GEMINI_MODEL,
     geminiModelGroups: GEMINI_MODEL_GROUPS,
-    hasGeminiKey: !!settings.geminiApiKeyEnc,
+    hasGeminiKey: ensureGeminiKeys(settings).length > 0,
+    geminiKeys: maskedKeys(settings),
     agentMaxSteps: settings.agentMaxSteps || 25,
     runHistory: (settings.runHistory || []).slice(0, 20),
     agentRunningDir,
@@ -156,13 +179,43 @@ ipcMain.handle("save-profile-fields", (_e, { profileDir, fields }) => {
 // never sent back to the renderer (only hasGeminiKey boolean).
 ipcMain.handle("save-gemini-settings", (_e, { apiKey, model, maxSteps }) => {
   const settings = loadSettings();
-  if (apiKey) settings.geminiApiKeyEnc = encryptSecret(String(apiKey).trim());
+  ensureGeminiKeys(settings);
+  if (apiKey) addGeminiKey(settings, apiKey);
   if (model) settings.geminiModel = String(model).trim();
   if (maxSteps) {
     settings.agentMaxSteps = Math.min(100, Math.max(1, Number(maxSteps) || 25));
   }
   saveSettings(settings);
-  return { ok: true, hasGeminiKey: !!settings.geminiApiKeyEnc };
+  return { ok: true, hasGeminiKey: settings.geminiApiKeysEnc.length > 0, geminiKeys: maskedKeys(settings) };
+});
+
+function addGeminiKey(settings, apiKey) {
+  const plain = String(apiKey || "").trim();
+  if (!plain) return false;
+  const dup = settings.geminiApiKeysEnc.some((k) => decryptSecret(k.enc) === plain);
+  if (dup) return false;
+  settings.geminiApiKeysEnc.push({
+    id: `key-${Date.now()}-${settings.geminiApiKeysEnc.length}`,
+    enc: encryptSecret(plain),
+    hint: plain.slice(-4),
+  });
+  return true;
+}
+
+ipcMain.handle("add-gemini-key", (_e, { apiKey }) => {
+  const settings = loadSettings();
+  ensureGeminiKeys(settings);
+  const added = addGeminiKey(settings, apiKey);
+  saveSettings(settings);
+  return { ok: true, added, geminiKeys: maskedKeys(settings) };
+});
+
+ipcMain.handle("remove-gemini-key", (_e, { id }) => {
+  const settings = loadSettings();
+  ensureGeminiKeys(settings);
+  settings.geminiApiKeysEnc = settings.geminiApiKeysEnc.filter((k) => k.id !== id);
+  saveSettings(settings);
+  return { ok: true, geminiKeys: maskedKeys(settings) };
 });
 
 ipcMain.handle("run-agent", async (_e, { profileDir }) => {
@@ -177,9 +230,10 @@ ipcMain.handle("run-agent", async (_e, { profileDir }) => {
   if (!instruction) {
     return { ok: false, error: "No instruction set. Write a global instruction or a per-profile instruction first." };
   }
-  const apiKey = decryptSecret(settings.geminiApiKeyEnc);
-  if (!apiKey) {
-    return { ok: false, error: "Gemini API key not saved yet. Paste it in AI Agent settings." };
+  const apiKeys = ensureGeminiKeys(settings)
+    .map((k) => decryptSecret(k.enc)).filter(Boolean);
+  if (!apiKeys.length) {
+    return { ok: false, error: "Gemini API key not saved yet. Add it in AI Agent settings." };
   }
   const userDataDir = chromeUserDataDir();
   const profile = listChromeProfiles(userDataDir).find((p) => p.dir === profileDir);
@@ -207,7 +261,7 @@ ipcMain.handle("run-agent", async (_e, { profileDir }) => {
       realUserDataDir: userDataDir,
       launcherBaseDir: app.getPath("userData"),
       chromeExe: chromeExecutable(),
-      apiKey,
+      apiKeys,
       model: settings.geminiModel || DEFAULT_GEMINI_MODEL,
       maxSteps: settings.agentMaxSteps || 25,
       control: agentControl,

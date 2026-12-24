@@ -18,6 +18,8 @@ import {
   parsePlannerResponse,
   needsApproval,
   detectProfileChromeState,
+  createQuotaFallback,
+  isQuotaError,
   DEFAULT_GEMINI_MODEL,
 } from "./agentLogic.js";
 
@@ -40,7 +42,9 @@ async function askGemini({ apiKey, model, prompt }) {
   });
   if (!res.ok) {
     const body = (await res.text()).slice(0, 300);
-    throw new Error(`Gemini API error ${res.status}: ${body}`);
+    const err = new Error(`Gemini API error ${res.status}: ${body}`);
+    err.status = res.status;
+    throw err;
   }
   const json = await res.json();
   return (
@@ -76,6 +80,7 @@ export async function runAgent({
   launcherBaseDir,
   chromeExe,
   apiKey,
+  apiKeys,
   model = DEFAULT_GEMINI_MODEL,
   maxSteps = 25,
   control,
@@ -88,8 +93,47 @@ export async function runAgent({
     profile.dir,
     launcherBaseDir
   );
+  // Auto-fallback: quota is per model and per Google project, so on
+  // 429/RESOURCE_EXHAUSTED we switch model (highest free quota first),
+  // and when all models are exhausted on one key, restart the chain
+  // on the next saved key. Stagehand v4.5 supports a per-call model
+  // override in act/extract options, so switching needs no re-init
+  // and the browser connection/page are preserved.
+  const keys = (apiKeys?.length ? apiKeys : [apiKey]).filter(Boolean);
+  const fallback = createQuotaFallback({ selectedModel: model, keyCount: keys.length });
+  const currentCreds = () => {
+    const { keyIndex, model: m } = fallback.current();
+    return { keyIndex, apiKey: keys[keyIndex], model: m };
+  };
+  async function withFallback(what, fn) {
+    for (;;) {
+      const creds = currentCreds();
+      try {
+        return await fn(creds);
+      } catch (e) {
+        if (!isQuotaError(e)) throw e;
+        const next = fallback.advance();
+        if (!next) {
+          throw new Error(
+            `Gemini quota khatam: saaray models (${fallback.models.join(", ")}) ` +
+            `aur saari ${keys.length} API key(s) par limit hit ho gayi (${what}). ` +
+            `Daily quota dopahar ~1 baje PKT reset hoti hai; ya doosre Google ` +
+            `project/account ki API key add karo (same project ki keys quota share karti hain).`
+          );
+        }
+        if (next.type === "key") {
+          log(`⚠ Quota hit (${what}) — API key #${creds.keyIndex + 1} ke saaray models khatam, ` +
+            `ab API key #${next.keyIndex + 1} par switch, model chain dobara: ${next.model}`);
+        } else {
+          log(`⚠ Quota hit (${what}) on ${creds.model} (key #${creds.keyIndex + 1}) — ` +
+            `auto-fallback model: ${next.model}`);
+        }
+      }
+    }
+  }
+
   log(`Chrome exe: ${chromeExe || "(auto-detect by Stagehand)"}`);
-  log(`Model: ${model} | Launcher dir: ${launcherDir}`);
+  log(`Model: ${model} | API keys: ${keys.length} | Fallback chain: ${fallback.models.join(" → ")} | Launcher dir: ${launcherDir}`);
 
   // Preflight: the isolated launcher shares the real profile folder
   // (junction), so if this same profile is already open in the user's
@@ -194,16 +238,18 @@ export async function runAgent({
   try {
     log("Connecting Stagehand (Gemini)…");
     try {
+      const c0 = currentCreds();
       stagehand = await Stagehand.create({
         browser,
-        model: { modelName: `google/${model}`, apiKey },
+        model: { modelName: `google/${c0.model}`, apiKey: c0.apiKey },
       });
     } catch (e) {
       log(`Stagehand connect failed (${e.message}); retrying once…`);
       await sleep(3000);
+      const c0 = currentCreds();
       stagehand = await Stagehand.create({
         browser,
-        model: { modelName: `google/${model}`, apiKey },
+        model: { modelName: `google/${c0.model}`, apiKey: c0.apiKey },
       });
     }
     log("Stagehand connected (Gemini). Agent starting…");
@@ -222,7 +268,8 @@ export async function runAgent({
       const prompt = buildPlannerPrompt({
         instruction, profile, fields, history, page: state,
       });
-      const reply = await askGemini({ apiKey, model, prompt });
+      const reply = await withFallback("planner", (c) =>
+        askGemini({ apiKey: c.apiKey, model: c.model, prompt }));
       const plan = parsePlannerResponse(reply);
       if (!plan) {
         log(`Step ${step}: planner reply not understood, retrying…`);
@@ -275,7 +322,10 @@ export async function runAgent({
           }
           log("Approved by user.");
         }
-        const result = await stagehand.act(plan.instruction);
+        const result = await withFallback("act", (c) =>
+          stagehand.act(plan.instruction, {
+            model: { modelName: `google/${c.model}`, apiKey: c.apiKey },
+          }));
         const ok = result?.success !== false;
         log(ok ? `  ✓ ${plan.instruction}` : `  ✗ failed: ${plan.instruction}`);
         history.push(`${ok ? "Did" : "Tried but failed"}: ${plan.instruction}`);
@@ -284,7 +334,10 @@ export async function runAgent({
       }
 
       if (plan.action === "extract") {
-        const result = await stagehand.extract(plan.instruction);
+        const result = await withFallback("extract", (c) =>
+          stagehand.extract(plan.instruction, {
+            model: { modelName: `google/${c.model}`, apiKey: c.apiKey },
+          }));
         const data =
           typeof result?.data === "string"
             ? result.data

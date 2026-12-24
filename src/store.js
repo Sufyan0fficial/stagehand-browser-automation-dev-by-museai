@@ -20,7 +20,8 @@ const DEFAULTS = {
   globalInstruction: "",
   profileFields: {}, // profileDir -> { location, primaryLocation, note, instruction }
   geminiModel: "gemini-3.5-flash-lite", // free-tier friendly default (500/day)
-  geminiApiKeyEnc: "",
+  geminiApiKeyEnc: "", // legacy single key, migrated into geminiApiKeysEnc
+  geminiApiKeysEnc: [], // [{ id, enc, hint }] hint = last 4 chars only
   agentMaxSteps: 25,
   runHistory: [], // [{ at, profileDir, profileName, source, status, summary, output }]
 };

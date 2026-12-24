@@ -132,8 +132,10 @@ export const GEMINI_MODEL_GROUPS = [
   {
     label: "Low free quota — sirf 20 requests/day (ek task mein khatam ho sakta hai)",
     models: [
-      { id: "gemini-2.5-flash-lite", label: "gemini-2.5-flash-lite — 10/min, sirf 20/day free ⚠" },
+      { id: "gemini-3.8-flash", label: "gemini-3.8-flash — 5/min, 20/day free" },
+      { id: "gemini-3.6-flash", label: "gemini-3.6-flash — 5/min, 20/day free" },
       { id: "gemini-3-flash-preview", label: "gemini-3-flash-preview — 5/min, 20/day free (preview)" },
+      { id: "gemini-2.5-flash-lite", label: "gemini-2.5-flash-lite — 10/min, sirf 20/day free ⚠" },
       { id: "gemini-3.5-flash", label: "gemini-3.5-flash — Flash class, ~20/day free" },
       { id: "gemini-2.5-flash", label: "gemini-2.5-flash — balanced, low free quota" },
     ],
@@ -151,6 +153,78 @@ export const GEMINI_MODEL_GROUPS = [
 export const KNOWN_GEMINI_MODELS = GEMINI_MODEL_GROUPS.flatMap((g) =>
   g.models.map((m) => m.id)
 );
+
+// ---- Auto-fallback on quota (429 / RESOURCE_EXHAUSTED) ----
+// Quota is per model AND per Google Cloud project, so when one model
+// hits its limit the agent can keep working on the next model, and
+// when every model is exhausted on one API key it can restart the
+// chain on the next key (extra keys only help if they belong to a
+// different project/account — same-project keys share one quota).
+// Chain order: highest free quota first, then lower (user's AI Studio
+// table, 2026-12-25). Only usable text models are in the chain.
+export const GEMINI_FALLBACK_CHAIN = [
+  { id: "gemini-3.5-flash-lite", rpd: 500 },
+  { id: "gemini-3.1-flash-lite", rpd: 500 },
+  { id: "gemini-3.8-flash", rpd: 20 },
+  { id: "gemini-3.6-flash", rpd: 20 },
+  { id: "gemini-3-flash-preview", rpd: 20 },
+  { id: "gemini-2.5-flash-lite", rpd: 20 },
+];
+
+/**
+ * Ordered model list for one key: start at the user-selected model,
+ * then fall back downward through the chain. A selected model that is
+ * not in the chain (custom / paid) is tried first, then the full
+ * chain follows. Never wraps back up to a higher model the user
+ * deliberately skipped.
+ */
+export function buildFallbackChain(selectedModel) {
+  const chain = GEMINI_FALLBACK_CHAIN.map((m) => m.id);
+  const selected = String(selectedModel || "").trim();
+  if (!selected) return chain;
+  const idx = chain.indexOf(selected);
+  if (idx >= 0) return chain.slice(idx);
+  return [selected, ...chain];
+}
+
+/** Is this error a Gemini quota / rate-limit rejection? */
+export function isQuotaError(err) {
+  if (!err) return false;
+  if (err.status === 429 || err.code === 429) return true;
+  const msg = String(err.message || err);
+  return /\b429\b|RESOURCE_EXHAUSTED|quota|rate.?limit/i.test(msg);
+}
+
+/**
+ * Pure fallback state machine over (apiKeyIndex, model).
+ * current() -> { keyIndex, model }
+ * advance() -> moves to the next model; when models run out on a key,
+ * moves to the next key and restarts the model chain. Returns
+ * { type: "model" | "key", keyIndex, model } or null when every
+ * key × model combination is exhausted.
+ */
+export function createQuotaFallback({ selectedModel, keyCount = 1 } = {}) {
+  const models = buildFallbackChain(selectedModel);
+  const keys = Math.max(1, Number(keyCount) || 1);
+  let keyIndex = 0;
+  let modelIndex = 0;
+  return {
+    models,
+    current: () => ({ keyIndex, model: models[modelIndex] }),
+    advance() {
+      if (modelIndex < models.length - 1) {
+        modelIndex += 1;
+        return { type: "model", keyIndex, model: models[modelIndex] };
+      }
+      if (keyIndex < keys - 1) {
+        keyIndex += 1;
+        modelIndex = 0;
+        return { type: "key", keyIndex, model: models[modelIndex] };
+      }
+      return null;
+    },
+  };
+}
 
 /**
  * From Chrome process command lines, decide whether THIS profile is

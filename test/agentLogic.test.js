@@ -113,3 +113,65 @@ test("Gemini model groups: 500/day flash-lite first, default 3.5-flash-lite", ()
   assert.ok(KNOWN_GEMINI_MODELS.includes("gemini-2.5-pro"));
   assert.equal(new Set(KNOWN_GEMINI_MODELS).size, KNOWN_GEMINI_MODELS.length);
 });
+
+import {
+  GEMINI_FALLBACK_CHAIN,
+  buildFallbackChain,
+  isQuotaError,
+  createQuotaFallback,
+} from "../src/agentLogic.js";
+
+test("fallback chain: highest free quota first, usable text models only", () => {
+  assert.deepEqual(GEMINI_FALLBACK_CHAIN.map((m) => m.id), [
+    "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash",
+    "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-2.5-flash-lite",
+  ]);
+  assert.equal(GEMINI_FALLBACK_CHAIN[0].rpd, 500);
+  assert.equal(GEMINI_FALLBACK_CHAIN[1].rpd, 500);
+  assert.ok(GEMINI_FALLBACK_CHAIN.slice(2).every((m) => m.rpd === 20));
+});
+
+test("buildFallbackChain: start at selected, fall downward, custom first", () => {
+  assert.equal(buildFallbackChain("gemini-3.5-flash-lite")[0], "gemini-3.5-flash-lite");
+  assert.equal(buildFallbackChain("gemini-3.5-flash-lite").length, 6);
+  assert.deepEqual(buildFallbackChain("gemini-3.6-flash"),
+    ["gemini-3.6-flash", "gemini-3-flash-preview", "gemini-2.5-flash-lite"]);
+  assert.deepEqual(buildFallbackChain("gemini-2.5-flash-lite"), ["gemini-2.5-flash-lite"]);
+  const custom = buildFallbackChain("my-custom-model");
+  assert.equal(custom[0], "my-custom-model");
+  assert.equal(custom[1], "gemini-3.5-flash-lite");
+  assert.equal(buildFallbackChain("")[0], "gemini-3.5-flash-lite");
+});
+
+test("isQuotaError: 429 / RESOURCE_EXHAUSTED / quota only", () => {
+  assert.equal(isQuotaError(Object.assign(new Error("x"), { status: 429 })), true);
+  assert.equal(isQuotaError(new Error("Gemini API error 429: RESOURCE_EXHAUSTED")), true);
+  assert.equal(isQuotaError(new Error("Quota exceeded for metric")), true);
+  assert.equal(isQuotaError(new Error("rate limit reached")), true);
+  assert.equal(isQuotaError(new Error("Gemini API error 400: bad request")), false);
+  assert.equal(isQuotaError(new Error("network timeout")), false);
+  assert.equal(isQuotaError(null), false);
+});
+
+test("createQuotaFallback: models then next key, chain restarts, then null", () => {
+  const f = createQuotaFallback({ selectedModel: "gemini-3.1-flash-lite", keyCount: 2 });
+  assert.deepEqual(f.current(), { keyIndex: 0, model: "gemini-3.1-flash-lite" });
+  const seen = [];
+  let step;
+  while ((step = f.advance())) seen.push(`${step.type}:${step.keyIndex}:${step.model}`);
+  assert.deepEqual(seen, [
+    "model:0:gemini-3.8-flash",
+    "model:0:gemini-3.6-flash",
+    "model:0:gemini-3-flash-preview",
+    "model:0:gemini-2.5-flash-lite",
+    "key:1:gemini-3.1-flash-lite",
+    "model:1:gemini-3.8-flash",
+    "model:1:gemini-3.6-flash",
+    "model:1:gemini-3-flash-preview",
+    "model:1:gemini-2.5-flash-lite",
+  ]);
+  assert.equal(f.advance(), null);
+  // Single key: exhausts after chain.
+  const one = createQuotaFallback({ selectedModel: "gemini-2.5-flash-lite", keyCount: 1 });
+  assert.equal(one.advance(), null);
+});

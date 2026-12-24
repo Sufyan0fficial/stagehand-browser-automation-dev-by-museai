@@ -10,6 +10,8 @@ contextBridge.exposeInMainWorld("api", {
     ipcRenderer.invoke("save-global-instruction", data),
   saveProfileFields: (data) => ipcRenderer.invoke("save-profile-fields", data),
   saveGeminiSettings: (data) => ipcRenderer.invoke("save-gemini-settings", data),
+  addGeminiKey: (data) => ipcRenderer.invoke("add-gemini-key", data),
+  removeGeminiKey: (data) => ipcRenderer.invoke("remove-gemini-key", data),
   runAgent: (data) => ipcRenderer.invoke("run-agent", data),
   stopAgent: () => ipcRenderer.invoke("stop-agent"),
   resumeAgent: () => ipcRenderer.invoke("resume-agent"),
