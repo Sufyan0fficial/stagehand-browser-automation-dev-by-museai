@@ -25,6 +25,12 @@ import {
   DEFAULT_AGENT_MAX_STEPS,
   normalizeMaxSteps,
 } from "./agentLogic.js";
+import {
+  buildPlanPrompt, parsePlan, normalizeAction, TIER0_TYPES,
+  originOf, locatorKey, cachePut, cacheRecord, makeWorkflow,
+  substituteVariables, createUsageTracker,
+} from "./hybridLogic.js";
+import { connectPlaywright, createDeterministicExecutor } from "./playwrightExecutor.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -90,7 +96,14 @@ export async function runAgent({
   control,
   log = () => {},
   onState = () => {},
+  locatorCache = {},
+  onCacheUpdate = () => {},
+  workflow = null, // replay mode: recorded actions, zero AI unless repair
+  variables = {},
 }) {
+  const usage = createUsageTracker();
+  let cache = locatorCache || {};
+  const updateCache = (next) => { cache = next; try { onCacheUpdate(cache); } catch {} };
   const maxSteps = normalizeMaxSteps(maxStepsRaw);
   const launcherDir = prepareIsolatedUserDataDir(
     realUserDataDir,
@@ -123,6 +136,7 @@ export async function runAgent({
     for (;;) {
       const creds = currentCreds();
       try {
+        usage.aiCall(what === "planner" || what === "decision" ? 2 : 1, creds.model);
         return await fn(creds);
       } catch (e) {
         const quota = isQuotaError(e);
@@ -206,12 +220,13 @@ export async function runAgent({
   // launching a second copy — a second launch against the same User
   // Data dir just hands off to the running window and exits, so its
   // debugging port never becomes ready and init times out at 60s.
+  let cdpUrl = "";
   async function tryReconnect() {
     try {
       const portFile = path.join(launcherDir, "DevToolsActivePort");
       const [port] = fs.readFileSync(portFile, "utf8").trim().split("\n");
       if (!port) return null;
-      const cdpUrl = `http://127.0.0.1:${port.trim()}`;
+      cdpUrl = `http://127.0.0.1:${port.trim()}`;
       const res = await fetch(`${cdpUrl}/json/version`, {
         signal: AbortSignal.timeout(3000),
       });
@@ -242,6 +257,7 @@ export async function runAgent({
         "--noerrdialogs",
       ],
     });
+    cdpUrl = b.cdpUrl || cdpUrl;
     log(`Chrome launched in ${Math.round((Date.now() - t0) / 1000)}s. CDP: ${b.cdpUrl || "?"}`);
     return b;
   }
@@ -277,6 +293,7 @@ export async function runAgent({
   const history = [];
   const extracted = [];
   try {
+    if (keys.length) {
     log("Connecting Stagehand (Gemini)…");
     try {
       const c0 = currentCreds();
@@ -294,6 +311,9 @@ export async function runAgent({
       });
     }
     log("Stagehand connected (Gemini). Agent starting…");
+    } else {
+      log("No Gemini key — replay/Tier-0 only mode (zero AI calls).");
+    }
     log(maxSteps === 0
       ? "Max steps: UNLIMITED (0) — run sirf task complete / Stop / quota khatam honay par rukega."
       : `Max steps: ${maxSteps} (safety limit — infinite loop aur API quota burn se bachao ke liye; AI panel se barha sakte ho, 0 = unlimited).`);
@@ -302,6 +322,170 @@ export async function runAgent({
     const pages = await browser.context.pages();
     const page = pages[0] || (await browser.context.newPage());
     try { await browser.context.setActivePage(page); } catch {}
+
+
+    // ---- Hybrid execution: planner-once + Router + tiers ----
+    const pw = await connectPlaywright(cdpUrl, log);
+    const executor = createDeterministicExecutor({ page, pwPage: pw?.page, log });
+    const recorded = [];
+
+    async function tier1Act(instr) {
+      if (!stagehand) throw new Error("Stagehand unavailable (no Gemini key) for AI repair.");
+      const result = await withFallback("act", (c) =>
+        stagehand.act(instr, { model: { modelName: `google/${c.model}`, apiKey: c.apiKey } }));
+      if (result?.success === false) throw new Error(`Stagehand act failed: ${instr}`);
+      await sleep(900);
+    }
+    async function learnLocator(action) {
+      // After AI found/clicked it, derive a selector from DOM so the
+      // GLOBAL cache can serve every profile next time (Tier 0).
+      if (!action.name) return;
+      const state = await pageState(page);
+      const v = await executor.validate({ ...action, selector: "" });
+      if (v.ok && v.selector) {
+        updateCache(cachePut(cache, {
+          origin: originOf(state.url), role: action.role,
+          name: action.name, selector: v.selector,
+        }));
+        log(`  💾 Locator cached globally: ${action.role} "${action.name}" → ${v.selector} (trial)`);
+      }
+    }
+    async function executeRouted(action, stepLabel) {
+      if (control.stopped) throw new Error("Stopped by user.");
+      const state = await pageState(page);
+      const origin = originOf(state.url);
+      if (TIER0_TYPES.includes(action.type)) {
+        // Cached locator first (global, validated before reuse).
+        let act = { ...action };
+        let key = "";
+        if ((action.type === "click" || action.type === "type") && action.name && !action.selector) {
+          key = locatorKey(origin, action.role, action.name);
+          const hit = cache[key];
+          if (hit?.selector) {
+            act = { ...action, selector: hit.selector };
+            log(`${stepLabel} [Tier0/cache ${hit.status}] ${action.type} ${action.role} "${action.name}"`);
+          }
+        }
+        try {
+          const r = await executor.execute(act);
+          usage.tier0();
+          if (key && cache[key]) updateCache(cacheRecord(cache, key, true));
+          if ((action.type === "click" || action.type === "type") && action.name && r.selector && !cache[key]) {
+            updateCache(cachePut(cache, { origin, role: action.role, name: action.name, selector: r.selector }));
+          }
+          log(`${stepLabel} [Tier0 free] ✓ ${action.type} ${action.name || action.url || ""}`);
+          recorded.push(action);
+          return r;
+        } catch (e) {
+          if (key && cache[key]) updateCache(cacheRecord(cache, key, false));
+          log(`${stepLabel} [Tier0] ✗ ${e.message} — escalating to Tier1 Stagehand (AI repair)…`);
+          const instr = action.type === "type"
+            ? `type "${action.value}" into the ${action.role || "field"} "${action.name}"`
+            : `click the ${action.role || "element"} "${action.name}"`;
+          await tier1Act(instr);
+          log(`${stepLabel} [Tier1] ✓ repaired via Stagehand`);
+          await learnLocator(action);
+          recorded.push(action);
+          return { ok: true, repaired: true };
+        }
+      }
+      if (action.type === "act") {
+        log(`${stepLabel} [Tier1] act: ${action.instruction}`);
+        await tier1Act(action.instruction);
+        recorded.push(action);
+        return { ok: true };
+      }
+      if (action.type === "extract") {
+        log(`${stepLabel} [Tier1] extract: ${action.instruction}`);
+        const result = await withFallback("extract", (c) =>
+          stagehand.extract(action.instruction, { model: { modelName: `google/${c.model}`, apiKey: c.apiKey } }));
+        const data = typeof result?.data === "string" ? result.data
+          : JSON.stringify(result?.data ?? result, null, 2);
+        extracted.push(data);
+        log(`  Extracted: ${String(data).slice(0, 300)}`);
+        recorded.push(action);
+        return { ok: true, data };
+      }
+      if (action.type === "decision") {
+        log(`${stepLabel} [Tier2] decision: ${action.question}`);
+        const st = await pageState(page);
+        const reply = await withFallback("decision", (c) => askGemini({
+          apiKey: c.apiKey, model: c.model,
+          prompt: `Task: ${instruction}\nPage: ${st.url}\nText:\n${st.text}\nQuestion: ${action.question}\nReply ONLY JSON {"answer":"...","output":"..."}`,
+        }));
+        extracted.push(reply);
+        log(`  Decision: ${String(reply).slice(0, 300)}`);
+        recorded.push(action);
+        return { ok: true, data: reply };
+      }
+      if (action.type === "need_user") {
+        log(`Paused — needs you: ${action.message}`);
+        onState("paused"); control.resume = false;
+        while (!control.resume && !control.stopped) await sleep(500);
+        if (control.stopped) throw new Error("Stopped by user.");
+        log("Resumed by user."); onState("running");
+        recorded.push(action);
+        return { ok: true };
+      }
+      throw new Error(`Router: unsupported action ${action.type}`);
+    }
+
+    async function runActions(actions, label) {
+      let steps = 0;
+      for (const raw of actions) {
+        const action = normalizeAction(raw);
+        if (!action) continue;
+        if (maxSteps !== 0 && steps >= maxSteps) break;
+        steps += 1;
+        if (action.type === "done") {
+          return { done: true, steps, output: action.output, summary: action.summary };
+        }
+        await executeRouted(action, `${label} ${steps}:`);
+      }
+      return { done: false, steps, output: "", summary: "" };
+    }
+
+    // Replay mode: recorded workflow, zero AI unless a step breaks.
+    if (workflow?.actions?.length) {
+      log(`▶ Replaying workflow "${workflow.name}" (${workflow.actions.length} actions, variables: ${JSON.stringify(variables)}) — Tier0, zero AI calls unless repair needed.`);
+      const r = await runActions(substituteVariables(workflow.actions, variables), "Replay");
+      log(usage.summary());
+      return {
+        status: "done", steps: r.steps, usage: usage.usage,
+        output: [r.output, ...extracted].filter(Boolean).join("\n"),
+        summary: r.summary || `Workflow replayed: ${workflow.name}`,
+      };
+    }
+
+    // Planner-once: one Gemini call -> structured plan -> Router.
+    if (keys.length) {
+      try {
+        const state = await pageState(page);
+        log("[Tier2] Planning once with Gemini (structured plan)…");
+        const reply = await withFallback("planner", (c) => askGemini({
+          apiKey: c.apiKey, model: c.model,
+          prompt: buildPlanPrompt({ instruction, profile, fields, page: state }),
+        }));
+        const plan = parsePlan(reply);
+        if (plan?.length) {
+          log(`Plan: ${plan.length} actions (${plan.map((a) => a.type).join(", ")})`);
+          const r = await runActions(plan, "Plan");
+          log(usage.summary());
+          const wf = recorded.length ? makeWorkflow({ instruction, actions: recorded }) : null;
+          if (wf) log(`💾 Workflow recorded globally: "${wf.name}" (${wf.actions.length} actions) — replay zero-AI on any profile.`);
+          return {
+            status: r.done ? "done" : "done", steps: r.steps, usage: usage.usage,
+            workflow: wf,
+            output: [r.output, ...extracted].filter(Boolean).join("\n"),
+            summary: r.summary || "Plan executed.",
+          };
+        }
+        log("Planner-once reply not a valid plan — falling back to step-by-step loop.");
+      } catch (e) {
+        if (control.stopped) throw e;
+        log(`Hybrid plan execution failed (${e.message}) — falling back to step-by-step loop.`);
+      }
+    }
 
     for (let step = 1; maxSteps === 0 || step <= maxSteps; step++) {
       if (control.stopped) {
@@ -324,7 +508,7 @@ export async function runAgent({
       if (plan.action === "done") {
         const output = [plan.output, ...extracted].filter(Boolean).join("\n");
         log(`Done. ${plan.summary || ""}`);
-        return { status: "done", output, summary: plan.summary, steps: step };
+        log(usage.summary()); return { status: "done", output, summary: plan.summary, steps: step, usage: usage.usage };
       }
 
       if (plan.action === "need_user") {

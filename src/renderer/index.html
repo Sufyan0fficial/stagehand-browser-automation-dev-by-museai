@@ -41,6 +41,12 @@
       <span id="agent-status" class="muted small"></span>
     </div>
     <pre id="agent-log" class="log hidden"></pre>
+    <details id="workflows-wrap" open>
+      <summary>Saved workflows (replay = zero AI calls) · <span id="cache-stats"></span></summary>
+      <p class="muted small">Successful tasks auto-record as workflows. Replay kisi bhi profile par chal sakta hai — locator cache <b>global</b> hai (sab profiles share karte hain), step toote to hi AI repair karega. Variables JSON mein do, e.g. {"title":"New listing"}.</p>
+      <div id="workflows"></div>
+      <button id="clear-cache" class="remove">Clear locator cache</button>
+    </details>
     <details id="history-wrap">
       <summary>Run history</summary>
       <div id="history"></div>

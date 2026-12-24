@@ -20,6 +20,7 @@ import {
   normalizeMaxSteps,
 } from "./agentLogic.js";
 import { runAgent } from "./agent.js";
+import { cacheStats, admission, workflowVariables } from "./hybridLogic.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let win = null;
@@ -125,7 +126,14 @@ ipcMain.handle("get-state", () => {
     geminiKeys: maskedKeys(settings),
     agentMaxSteps: resolveAgentMaxSteps(settings),
     runHistory: (settings.runHistory || []).slice(0, 20),
+    workflows: (settings.workflows || []).map((w) => ({
+      id: w.id, name: w.name, actions: w.actions?.length || 0,
+      variables: workflowVariables(w.actions), replays: w.replays || 0,
+    })),
+    cacheStats: cacheStats(settings.locatorCache),
     agentRunningDir,
+    agentRunningDirs: [...runningAgents.keys()],
+    agentQueuedDirs: agentQueue.map((q) => q.profileDir),
   };
 });
 
@@ -169,9 +177,21 @@ ipcMain.handle("restore-profiles", () => {
 });
 
 // ---- AI task agent (Stagehand + Gemini) ----
-// One agent run at a time. Control object is mutated by stop/resume IPC.
-let agentRunningDir = null;
-let agentControl = null;
+// Per-profile queue/lock: one task per profile at a time, up to 2
+// profiles in parallel, rest queue. Controls mutated by stop/resume IPC.
+let agentRunningDir = null; // legacy single value for renderer compat
+const runningAgents = new Map(); // profileDir -> control
+const agentQueue = []; // [{profileDir, start}]
+function pumpQueue() {
+  for (let i = 0; i < agentQueue.length; i++) {
+    const q = agentQueue[i];
+    if (admission([...runningAgents.keys()], q.profileDir) === "run") {
+      agentQueue.splice(i, 1); i -= 1;
+      q.start();
+    }
+  }
+  agentRunningDir = [...runningAgents.keys()][0] || null;
+}
 
 function sendToRenderer(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
@@ -244,89 +264,115 @@ ipcMain.handle("remove-gemini-key", (_e, { id }) => {
   return { ok: true, geminiKeys: maskedKeys(settings) };
 });
 
-ipcMain.handle("run-agent", async (_e, { profileDir }) => {
-  if (agentRunningDir) {
-    return { ok: false, error: `Agent already running on ${agentRunningDir}. Stop it first.` };
-  }
+async function executeRun(profileDir, { workflow = null, variables = {} } = {}) {
   const settings = loadSettings();
   const fields = normalizeProfileFields(settings.profileFields?.[profileDir]);
-  const { instruction, source } = resolveInstruction(
-    settings.globalInstruction, fields.instruction
-  );
-  if (!instruction) {
-    return { ok: false, error: "No instruction set. Write a global instruction or a per-profile instruction first." };
-  }
-  const apiKeys = ensureGeminiKeys(settings)
-    .map((k) => decryptSecret(k.enc)).filter(Boolean);
-  if (!apiKeys.length) {
+  const { instruction, source } = workflow
+    ? { instruction: workflow.instruction, source: "workflow" }
+    : resolveInstruction(settings.globalInstruction, fields.instruction);
+  if (!instruction) return { ok: false, error: "No instruction set. Write a global instruction or a per-profile instruction first." };
+  const apiKeys = ensureGeminiKeys(settings).map((k) => decryptSecret(k.enc)).filter(Boolean);
+  if (!apiKeys.length && !workflow) {
     return { ok: false, error: "Gemini API key not saved yet. Add it in AI Agent settings." };
   }
   const userDataDir = chromeUserDataDir();
   const profile = listChromeProfiles(userDataDir).find((p) => p.dir === profileDir);
   if (!profile) return { ok: false, error: "Profile not found." };
 
+  const control = { stopped: false, resume: false };
+  runningAgents.set(profileDir, control);
   agentRunningDir = profileDir;
-  agentControl = { stopped: false, resume: false };
   sessionOpened.set(profileDir, Date.now());
-  const log = (line) =>
-    sendToRenderer("agent-log", { profileDir, line, at: Date.now() });
-  log(`Instruction source: ${source === "profile" ? "per-profile" : "global"}`);
+  const log = (line) => sendToRenderer("agent-log", { profileDir, line, at: Date.now() });
+  log(workflow ? `Workflow replay: ${workflow.name}` : `Instruction source: ${source === "profile" ? "per-profile" : "global"}`);
   log(`Task: ${instruction}`);
-
   try {
     const result = await runAgent({
-      profile,
-      fields,
-      instruction,
+      profile, fields, instruction,
       realUserDataDir: userDataDir,
       launcherBaseDir: app.getPath("userData"),
       chromeExe: chromeExecutable(),
       apiKeys,
       model: settings.geminiModel || DEFAULT_GEMINI_MODEL,
       maxSteps: resolveAgentMaxSteps(settings),
-      control: agentControl,
-      log,
-      onState: (state) =>
-        sendToRenderer("agent-state", { profileDir, state }),
+      control, log,
+      onState: (state) => sendToRenderer("agent-state", { profileDir, state }),
+      locatorCache: settings.locatorCache || {},
+      onCacheUpdate: (cache) => {
+        const s3 = loadSettings(); s3.locatorCache = cache; saveSettings(s3);
+      },
+      workflow, variables,
     });
     const s2 = loadSettings();
-    s2.runHistory = [
-      {
-        at: new Date().toISOString(),
-        profileDir,
-        profileName: profile.name,
-        source,
-        instruction,
-        status: result.status,
-        summary: result.summary || "",
-        output: result.output || "",
-        steps: result.steps,
-      },
-      ...(s2.runHistory || []),
-    ].slice(0, 50);
+    if (result.workflow?.actions?.length) {
+      const list = (s2.workflows || []).filter((w) => w.id !== result.workflow.id);
+      s2.workflows = [result.workflow, ...list].slice(0, 50);
+    }
+    if (workflow) {
+      s2.workflows = (s2.workflows || []).map((w) =>
+        w.id === workflow.id ? { ...w, replays: (w.replays || 0) + 1 } : w);
+    }
+    s2.runHistory = [{
+      at: new Date().toISOString(), profileDir, profileName: profile.name,
+      source, instruction, status: result.status,
+      summary: result.summary || "", output: result.output || "",
+      steps: result.steps, usage: result.usage || null,
+    }, ...(s2.runHistory || [])].slice(0, 50);
     saveSettings(s2);
     sendToRenderer("agent-done", { profileDir, ...result });
     return { ok: true, ...result };
   } catch (err) {
     log(`Agent error: ${err.message}`);
-    sendToRenderer("agent-done", {
-      profileDir, status: "error", summary: err.message, output: "",
-    });
+    sendToRenderer("agent-done", { profileDir, status: "error", summary: err.message, output: "" });
     return { ok: false, error: err.message };
   } finally {
-    agentRunningDir = null;
-    agentControl = null;
+    runningAgents.delete(profileDir);
     detectCache.at = 0;
+    pumpQueue();
   }
-});
+}
 
-ipcMain.handle("stop-agent", () => {
-  if (agentControl) agentControl.stopped = true;
+function enqueueRun(profileDir, opts = {}) {
+  return new Promise((resolve) => {
+    const start = () => executeRun(profileDir, opts).then(resolve);
+    const verdict = admission([...runningAgents.keys()], profileDir);
+    if (verdict === "run") start();
+    else {
+      agentQueue.push({ profileDir, start });
+      sendToRenderer("agent-log", { profileDir, line: `⏳ Queued (${verdict === "queue-same-profile" ? "same profile busy" : "parallel limit"}) — will start automatically.`, at: Date.now() });
+    }
+  });
+}
+
+ipcMain.handle("run-agent", (_e, { profileDir }) => enqueueRun(profileDir));
+
+ipcMain.handle("replay-workflow", (_e, { workflowId, profileDir, variables }) => {
+  const settings = loadSettings();
+  const workflow = (settings.workflows || []).find((w) => w.id === workflowId);
+  if (!workflow) return { ok: false, error: "Workflow not found." };
+  return enqueueRun(profileDir, { workflow, variables: variables || {} });
+});
+ipcMain.handle("delete-workflow", (_e, { workflowId }) => {
+  const settings = loadSettings();
+  settings.workflows = (settings.workflows || []).filter((w) => w.id !== workflowId);
+  saveSettings(settings);
   return { ok: true };
 });
+ipcMain.handle("clear-locator-cache", () => {
+  const settings = loadSettings();
+  settings.locatorCache = {};
+  saveSettings(settings);
+  return { ok: true, cacheStats: cacheStats({}) };
+});
 
-ipcMain.handle("resume-agent", () => {
-  if (agentControl) agentControl.resume = true;
+ipcMain.handle("stop-agent", (_e, { profileDir } = {}) => {
+  if (profileDir && runningAgents.has(profileDir)) runningAgents.get(profileDir).stopped = true;
+  else for (const c of runningAgents.values()) c.stopped = true;
+  return { ok: true };
+});
+ipcMain.handle("resume-agent", (_e, { profileDir } = {}) => {
+  if (profileDir && runningAgents.has(profileDir)) runningAgents.get(profileDir).resume = true;
+  else for (const c of runningAgents.values()) c.resume = true;
   return { ok: true };
 });
 

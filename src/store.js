@@ -24,7 +24,9 @@ const DEFAULTS = {
   geminiApiKeysEnc: [], // [{ id, enc, hint }] hint = last 4 chars only
   agentMaxSteps: 100, // safety brake vs infinite loop / quota burn; 0 = unlimited
   agentMaxStepsVersion: 0, // main migrates old default 25 -> 100 once, then sets 2
-  runHistory: [], // [{ at, profileDir, profileName, source, status, summary, output }]
+  runHistory: [], // [{ at, profileDir, profileName, source, status, summary, output, usage }]
+  locatorCache: {}, // GLOBAL across profiles: origin|role|name -> selector+stats
+  workflows: [], // recorded plans, replayable zero-AI on any profile
 };
 
 export function loadSettings() {

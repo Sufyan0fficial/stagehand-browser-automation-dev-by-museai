@@ -122,7 +122,7 @@ function profileRow(p) {
 
     const runBtn = el("button", "agent",
       agentRunningDir === p.dir ? "Agent Running…" : "Run Agent");
-    runBtn.disabled = !!agentRunningDir;
+    runBtn.disabled = agentRunningDir === p.dir;
     runBtn.title = "Run the AI agent in this profile with its instruction";
     runBtn.onclick = async () => {
       logEl.textContent = "";
@@ -178,6 +178,8 @@ function renderHistory(history) {
     item.append(el("div", "small",
       `${new Date(h.at).toLocaleString()} · ${h.profileName} · ${h.status} · ${h.source} instruction`));
     if (h.summary) item.append(el("div", "muted small", h.summary));
+    if (h.usage) item.append(el("div", "muted small",
+      `API calls: ${h.usage.calls} · Tier0 free actions: ${h.usage.tier0Actions}`));
     if (h.output) {
       const pre = el("pre", "log", h.output);
       item.append(pre);
@@ -185,6 +187,62 @@ function renderHistory(history) {
     wrap.append(item);
   }
 }
+
+
+function renderWorkflows(workflows, stats) {
+  const wrap = $("workflows");
+  if (!wrap) return;
+  $("cache-stats").textContent = stats
+    ? `locator cache: ${stats.total} (${stats.confirmed} confirmed, ${stats.trial} trial)`
+    : "";
+  wrap.innerHTML = "";
+  if (!workflows?.length) {
+    wrap.append(el("p", "muted small", "No workflows yet — pehla successful task auto-record ho jayega."));
+    return;
+  }
+  for (const w of workflows) {
+    const item = el("div", "history-item");
+    item.append(el("div", "small",
+      `${w.name} · ${w.actions} actions · replays: ${w.replays}` +
+      (w.variables?.length ? ` · variables: ${w.variables.join(", ")}` : "")));
+    const row = el("div", "settings-row");
+    const sel = document.createElement("select");
+    for (const p of profiles) {
+      const o = document.createElement("option");
+      o.value = p.dir; o.textContent = p.name;
+      sel.append(o);
+    }
+    const vars = document.createElement("input");
+    vars.type = "text"; vars.placeholder = 'variables JSON (optional)';
+    const replay = el("button", "agent", "Replay (0 AI)");
+    replay.onclick = async () => {
+      let variables = {};
+      try { variables = vars.value.trim() ? JSON.parse(vars.value) : {}; }
+      catch { appendLog("✗ Variables JSON invalid hai."); return; }
+      logEl.textContent = "";
+      appendLog(`▶ Replaying "${w.name}" on ${sel.selectedOptions[0]?.textContent}…`);
+      $("agent-controls").classList.remove("hidden");
+      const res = await window.api.replayWorkflow(
+        { workflowId: w.id, profileDir: sel.value, variables });
+      if (!res.ok && res.error) appendLog(`✗ ${res.error}`);
+      $("agent-controls").classList.add("hidden");
+      lastSignature = ""; await refresh();
+    };
+    const del = el("button", "remove", "Delete");
+    del.onclick = async () => {
+      await window.api.deleteWorkflow({ workflowId: w.id });
+      lastSignature = ""; await refresh();
+    };
+    row.append(sel, vars, replay, del);
+    item.append(row);
+    wrap.append(item);
+  }
+}
+$("clear-cache").onclick = async () => {
+  await window.api.clearLocatorCache();
+  appendLog("Locator cache cleared (global).");
+  lastSignature = ""; await refresh();
+};
 
 function render() {
   tabProfiles.classList.toggle("active", tab === "profiles");
@@ -330,6 +388,7 @@ async function refresh() {
     renderKeys();
   }
   renderHistory(state.runHistory);
+  renderWorkflows(state.workflows, state.cacheStats);
   const signature = JSON.stringify(
     [...profiles, ...removedProfiles].map((p) =>
       [p.dir, p.name, !!p.open, p.fields, p.instructionSource, agentRunningDir])
