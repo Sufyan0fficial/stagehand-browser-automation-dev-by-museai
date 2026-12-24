@@ -6,4 +6,17 @@ contextBridge.exposeInMainWorld("api", {
   removeProfile: (data) => ipcRenderer.invoke("remove-profile", data),
   restoreProfile: (data) => ipcRenderer.invoke("restore-profile", data),
   restoreProfiles: () => ipcRenderer.invoke("restore-profiles"),
+  saveGlobalInstruction: (data) =>
+    ipcRenderer.invoke("save-global-instruction", data),
+  saveProfileFields: (data) => ipcRenderer.invoke("save-profile-fields", data),
+  saveGeminiSettings: (data) => ipcRenderer.invoke("save-gemini-settings", data),
+  runAgent: (data) => ipcRenderer.invoke("run-agent", data),
+  stopAgent: () => ipcRenderer.invoke("stop-agent"),
+  resumeAgent: () => ipcRenderer.invoke("resume-agent"),
+  agentApprovalResponse: (data) =>
+    ipcRenderer.invoke("agent-approval-response", data),
+  onAgentLog: (cb) => ipcRenderer.on("agent-log", (_e, p) => cb(p)),
+  onAgentState: (cb) => ipcRenderer.on("agent-state", (_e, p) => cb(p)),
+  onAgentApproval: (cb) => ipcRenderer.on("agent-approval", (_e, p) => cb(p)),
+  onAgentDone: (cb) => ipcRenderer.on("agent-done", (_e, p) => cb(p)),
 });

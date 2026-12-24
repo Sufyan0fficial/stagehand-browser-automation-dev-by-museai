@@ -11,6 +11,36 @@
     <h1>Chrome Profiles</h1>
     <input id="search" type="search" placeholder="Search profiles…" />
   </header>
+
+  <section class="panel" id="agent-panel">
+    <h2>AI Task Agent <span class="muted small">(Stagehand + Gemini, local Chrome)</span></h2>
+    <label class="field-label" for="global-instruction">Global instruction — used for any profile that has no per-profile instruction</label>
+    <textarea id="global-instruction" rows="3"
+      placeholder="e.g. Go to example.com, log in is already done, open Settings and turn on email notifications. Output is optional — just perform the actions."></textarea>
+    <div class="settings-row">
+      <input id="gemini-key" type="password" placeholder="Gemini API key (saved encrypted, local only)" />
+      <input id="gemini-model" type="text" placeholder="gemini-2.5-flash" title="Gemini model" />
+      <input id="agent-max-steps" type="number" min="1" max="100" title="Max agent steps" />
+      <button id="save-agent-settings" class="open">Save</button>
+      <span id="agent-settings-status" class="muted small"></span>
+    </div>
+    <div id="approval-bar" class="approval hidden">
+      <span id="approval-text"></span>
+      <button id="approval-yes" class="open">Approve</button>
+      <button id="approval-no" class="remove">Decline</button>
+    </div>
+    <div id="agent-controls" class="hidden">
+      <button id="stop-agent" class="remove">Stop Agent</button>
+      <button id="resume-agent" class="open hidden">Resume (manual step done)</button>
+      <span id="agent-status" class="muted small"></span>
+    </div>
+    <pre id="agent-log" class="log hidden"></pre>
+    <details id="history-wrap">
+      <summary>Run history</summary>
+      <div id="history"></div>
+    </details>
+  </section>
+
   <nav class="tabs">
     <button id="tab-profiles" class="tab active">Profiles</button>
     <button id="tab-removed" class="tab">Removed <span id="removed-count"></span></button>

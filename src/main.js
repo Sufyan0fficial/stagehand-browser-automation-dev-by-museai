@@ -9,7 +9,13 @@ import {
   detectOpenProfiles,
 } from "./profiles.js";
 import { reconcileOpened } from "./openState.js";
-import { loadSettings, saveSettings } from "./store.js";
+import { loadSettings, saveSettings, encryptSecret, decryptSecret } from "./store.js";
+import {
+  resolveInstruction,
+  normalizeProfileFields,
+  applyProfileFields,
+} from "./agentLogic.js";
+import { runAgent } from "./agent.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let win = null;
@@ -32,8 +38,8 @@ function openProfileDirs(userDataDir) {
 
 function createWindow() {
   win = new BrowserWindow({
-    width: 760,
-    height: 720,
+    width: 900,
+    height: 860,
     title: "Chrome Profiles",
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
@@ -58,12 +64,23 @@ ipcMain.handle("get-state", () => {
   const all = listChromeProfiles(userDataDir).map((p) => ({
     ...p,
     open: openDirs.has(p.dir),
+    fields: normalizeProfileFields(settings.profileFields?.[p.dir]),
+    instructionSource: resolveInstruction(
+      settings.globalInstruction,
+      settings.profileFields?.[p.dir]?.instruction
+    ).source,
   }));
   return {
     userDataDir,
     chromeExe: chromeExecutable(),
     profiles: all.filter((p) => !hidden.has(p.dir)),
     removedProfiles: all.filter((p) => hidden.has(p.dir)),
+    globalInstruction: settings.globalInstruction || "",
+    geminiModel: settings.geminiModel || "gemini-2.5-flash",
+    hasGeminiKey: !!settings.geminiApiKeyEnc,
+    agentMaxSteps: settings.agentMaxSteps || 25,
+    runHistory: (settings.runHistory || []).slice(0, 20),
+    agentRunningDir,
   };
 });
 
@@ -103,5 +120,143 @@ ipcMain.handle("restore-profiles", () => {
   const settings = loadSettings();
   settings.hiddenProfiles = [];
   saveSettings(settings);
+  return { ok: true };
+});
+
+// ---- AI task agent (Stagehand + Gemini) ----
+// One agent run at a time. Control object is mutated by stop/resume IPC.
+let agentRunningDir = null;
+let agentControl = null;
+let approvalResolve = null;
+
+function sendToRenderer(channel, payload) {
+  if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+}
+
+ipcMain.handle("save-global-instruction", (_e, { instruction }) => {
+  const settings = loadSettings();
+  settings.globalInstruction = String(instruction || "");
+  saveSettings(settings);
+  return { ok: true };
+});
+
+ipcMain.handle("save-profile-fields", (_e, { profileDir, fields }) => {
+  const settings = loadSettings();
+  settings.profileFields = applyProfileFields(
+    settings.profileFields, profileDir, fields
+  );
+  saveSettings(settings);
+  return { ok: true, fields: settings.profileFields[profileDir] };
+});
+
+// Gemini key is encrypted with safeStorage before hitting disk and is
+// never sent back to the renderer (only hasGeminiKey boolean).
+ipcMain.handle("save-gemini-settings", (_e, { apiKey, model, maxSteps }) => {
+  const settings = loadSettings();
+  if (apiKey) settings.geminiApiKeyEnc = encryptSecret(String(apiKey).trim());
+  if (model) settings.geminiModel = String(model).trim();
+  if (maxSteps) {
+    settings.agentMaxSteps = Math.min(100, Math.max(1, Number(maxSteps) || 25));
+  }
+  saveSettings(settings);
+  return { ok: true, hasGeminiKey: !!settings.geminiApiKeyEnc };
+});
+
+ipcMain.handle("run-agent", async (_e, { profileDir }) => {
+  if (agentRunningDir) {
+    return { ok: false, error: `Agent already running on ${agentRunningDir}. Stop it first.` };
+  }
+  const settings = loadSettings();
+  const fields = normalizeProfileFields(settings.profileFields?.[profileDir]);
+  const { instruction, source } = resolveInstruction(
+    settings.globalInstruction, fields.instruction
+  );
+  if (!instruction) {
+    return { ok: false, error: "No instruction set. Write a global instruction or a per-profile instruction first." };
+  }
+  const apiKey = decryptSecret(settings.geminiApiKeyEnc);
+  if (!apiKey) {
+    return { ok: false, error: "Gemini API key not saved yet. Paste it in AI Agent settings." };
+  }
+  const userDataDir = chromeUserDataDir();
+  const profile = listChromeProfiles(userDataDir).find((p) => p.dir === profileDir);
+  if (!profile) return { ok: false, error: "Profile not found." };
+
+  agentRunningDir = profileDir;
+  agentControl = { stopped: false, resume: false };
+  sessionOpened.set(profileDir, Date.now());
+  const log = (line) =>
+    sendToRenderer("agent-log", { profileDir, line, at: Date.now() });
+  log(`Instruction source: ${source === "profile" ? "per-profile" : "global"}`);
+  log(`Task: ${instruction}`);
+
+  const requestApproval = (actionText) =>
+    new Promise((resolve) => {
+      approvalResolve = resolve;
+      sendToRenderer("agent-approval", { profileDir, actionText });
+    });
+
+  try {
+    const result = await runAgent({
+      profile,
+      fields,
+      instruction,
+      realUserDataDir: userDataDir,
+      launcherBaseDir: app.getPath("userData"),
+      chromeExe: chromeExecutable(),
+      apiKey,
+      model: settings.geminiModel || "gemini-2.5-flash",
+      maxSteps: settings.agentMaxSteps || 25,
+      control: agentControl,
+      requestApproval,
+      log,
+      onState: (state) =>
+        sendToRenderer("agent-state", { profileDir, state }),
+    });
+    const s2 = loadSettings();
+    s2.runHistory = [
+      {
+        at: new Date().toISOString(),
+        profileDir,
+        profileName: profile.name,
+        source,
+        instruction,
+        status: result.status,
+        summary: result.summary || "",
+        output: result.output || "",
+        steps: result.steps,
+      },
+      ...(s2.runHistory || []),
+    ].slice(0, 50);
+    saveSettings(s2);
+    sendToRenderer("agent-done", { profileDir, ...result });
+    return { ok: true, ...result };
+  } catch (err) {
+    log(`Agent error: ${err.message}`);
+    sendToRenderer("agent-done", {
+      profileDir, status: "error", summary: err.message, output: "",
+    });
+    return { ok: false, error: err.message };
+  } finally {
+    agentRunningDir = null;
+    agentControl = null;
+    approvalResolve = null;
+    detectCache.at = 0;
+  }
+});
+
+ipcMain.handle("stop-agent", () => {
+  if (agentControl) agentControl.stopped = true;
+  if (approvalResolve) { approvalResolve(false); approvalResolve = null; }
+  return { ok: true };
+});
+
+ipcMain.handle("resume-agent", () => {
+  if (agentControl) agentControl.resume = true;
+  return { ok: true };
+});
+
+ipcMain.handle("agent-approval-response", (_e, { approved }) => {
+  if (approvalResolve) { approvalResolve(!!approved); approvalResolve = null; }
   return { ok: true };
 });

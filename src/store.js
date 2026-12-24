@@ -16,6 +16,13 @@ const DEFAULTS = {
   statuses: {}, // profileDir -> { ip, city, country, at }
   llmModel: "openai/gpt-5.4-mini",
   llmApiKeyEnc: "",
+  // AI task agent (Stagehand + Gemini)
+  globalInstruction: "",
+  profileFields: {}, // profileDir -> { location, primaryLocation, note, instruction }
+  geminiModel: "gemini-2.5-flash",
+  geminiApiKeyEnc: "",
+  agentMaxSteps: 25,
+  runHistory: [], // [{ at, profileDir, profileName, source, status, summary, output }]
 };
 
 export function loadSettings() {

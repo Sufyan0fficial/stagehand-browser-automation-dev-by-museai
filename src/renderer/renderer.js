@@ -1,160 +1,296 @@
-// Simple portal: list Chrome profiles, Open one, or Remove it from
-// this list (the Chrome profile itself is never deleted). Removed
-// profiles live in the Removed tab, where each can be recovered.
+// Chrome profile portal + AI task agent.
+// Profiles: Open (disabled "Opened" while open), Remove (portal-only),
+// Removed tab + Recover. Agent: global instruction, optional per-profile
+// instruction (wins over global), per-profile location / primary
+// location / note fields, Run Agent with live log, stop/resume, approval.
 let profiles = [];
 let removedProfiles = [];
-let tab = "profiles"; // "profiles" | "removed"
-const openingDirs = new Set(); // click in flight
-const justOpenedDirs = new Map(); // dir -> ts, until detection confirms
+let tab = "profiles";
+let agentRunningDir = null;
+let agentPaused = false;
+const openingDirs = new Set();
+const justOpenedDirs = new Map();
+const expandedDirs = new Set();
 
-const listEl = document.getElementById("list");
-const metaEl = document.getElementById("meta");
-const searchEl = document.getElementById("search");
-const tabProfiles = document.getElementById("tab-profiles");
-const tabRemoved = document.getElementById("tab-removed");
-const removedCountEl = document.getElementById("removed-count");
+const $ = (id) => document.getElementById(id);
+const listEl = $("list"), metaEl = $("meta"), searchEl = $("search");
+const tabProfiles = $("tab-profiles"), tabRemoved = $("tab-removed");
+const removedCountEl = $("removed-count");
+const logEl = $("agent-log");
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+}
+
+function appendLog(line) {
+  logEl.classList.remove("hidden");
+  logEl.textContent += line + "\n";
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function fieldsSummary(p) {
+  const f = p.fields || {};
+  const bits = [];
+  if (f.location) bits.push(`📍 ${f.location}${f.primaryLocation ? " (primary)" : ""}`);
+  else if (f.primaryLocation) bits.push("📍 primary location");
+  if (f.note) bits.push(f.note);
+  bits.push(
+    p.instructionSource === "profile" ? "Instruction: per-profile"
+    : p.instructionSource === "global" ? "Instruction: global"
+    : "Instruction: none set"
+  );
+  return bits.join(" · ");
+}
+
+function editPanel(p) {
+  const f = p.fields || {};
+  const panel = el("div", "edit-panel");
+
+  const loc = document.createElement("input");
+  loc.type = "text"; loc.placeholder = "Location (type manually)";
+  loc.value = f.location || "";
+  const primaryWrap = el("label", "check");
+  const primary = document.createElement("input");
+  primary.type = "checkbox"; primary.checked = !!f.primaryLocation;
+  primaryWrap.append(primary, document.createTextNode(" Primary location"));
+  const note = document.createElement("input");
+  note.type = "text"; note.placeholder = "Note";
+  note.value = f.note || "";
+  const instr = document.createElement("textarea");
+  instr.rows = 3;
+  instr.placeholder = "Per-profile instruction (optional — overrides global for this profile)";
+  instr.value = f.instruction || "";
+
+  const save = el("button", "open", "Save");
+  const status = el("span", "muted small");
+  save.onclick = async () => {
+    await window.api.saveProfileFields({
+      profileDir: p.dir,
+      fields: {
+        location: loc.value,
+        primaryLocation: primary.checked,
+        note: note.value,
+        instruction: instr.value,
+      },
+    });
+    status.textContent = "Saved ✓";
+    lastSignature = "";
+    await refresh();
+  };
+  const row1 = el("div", "settings-row");
+  row1.append(loc, primaryWrap);
+  const row2 = el("div", "settings-row");
+  row2.append(note, save, status);
+  panel.append(row1, row2, instr);
+  return panel;
+}
 
 function profileRow(p) {
-  const row = document.createElement("div");
-  row.className = "row";
-
-  const info = document.createElement("div");
-  info.className = "info";
-  const name = document.createElement("div");
-  name.className = "name";
-  name.textContent = p.name;
-  const sub = document.createElement("div");
-  sub.className = "muted small";
-  sub.textContent = [p.email, p.dir].filter(Boolean).join(" · ");
-  info.append(name, sub);
+  const wrap = el("div", "row-wrap");
+  const row = el("div", "row");
+  const info = el("div", "info");
+  info.append(
+    el("div", "name", p.name),
+    el("div", "muted small", [p.email, p.dir].filter(Boolean).join(" · ")),
+    el("div", "muted small", fieldsSummary(p))
+  );
   row.append(info);
 
   if (tab === "profiles") {
-    const openBtn = document.createElement("button");
-    openBtn.className = "open";
+    const isOpen = p.open || Date.now() - (justOpenedDirs.get(p.dir) || 0) < 20000;
+    const openBtn = el("button", "open");
     openBtn.dataset.dir = p.dir;
-    // Open profiles stay disabled with text "Opened" while their Chrome
-    // window is open; polling re-enables the button once it closes.
-    const isOpen =
-      p.open || Date.now() - (justOpenedDirs.get(p.dir) || 0) < 20000;
-    if (openingDirs.has(p.dir)) {
-      openBtn.textContent = "Opening…";
-      openBtn.disabled = true;
-    } else if (isOpen) {
-      openBtn.textContent = "Opened";
-      openBtn.disabled = true;
+    if (openingDirs.has(p.dir)) { openBtn.textContent = "Opening…"; openBtn.disabled = true; }
+    else if (isOpen) {
+      openBtn.textContent = "Opened"; openBtn.disabled = true;
       openBtn.title = "This Chrome profile is already open";
-    } else {
-      openBtn.textContent = "Open";
-      openBtn.disabled = false;
-    }
+    } else openBtn.textContent = "Open";
     openBtn.onclick = async () => {
-      openingDirs.add(p.dir);
-      render();
+      openingDirs.add(p.dir); render();
       const res = await window.api.openProfile({ profileDir: p.dir });
       openingDirs.delete(p.dir);
-      if (res.ok) {
-        justOpenedDirs.set(p.dir, Date.now());
+      if (res.ok) { justOpenedDirs.set(p.dir, Date.now()); render(); refresh(); }
+      else {
         render();
-        refresh();
-// Keep button states live: a profile opened/closed outside the portal
-// (or closed after opening here) updates its button within seconds.
-setInterval(refresh, 4000); // confirm via detection on the next poll cycle
-      } else {
-        render();
-        const btn = listEl.querySelector(
-          `button.open[data-dir="${CSS.escape(p.dir)}"]`
-        );
-        if (btn) {
-          btn.textContent = "Failed";
-          btn.title = res.error || "Could not open Chrome";
-          setTimeout(render, 2000);
-        }
+        const btn = listEl.querySelector(`button.open[data-dir="${CSS.escape(p.dir)}"]`);
+        if (btn) { btn.textContent = "Failed"; btn.title = res.error || ""; setTimeout(render, 2000); }
       }
     };
 
-    const removeBtn = document.createElement("button");
-    removeBtn.className = "remove";
-    removeBtn.textContent = "Remove";
+    const runBtn = el("button", "agent",
+      agentRunningDir === p.dir ? "Agent Running…" : "Run Agent");
+    runBtn.disabled = !!agentRunningDir;
+    runBtn.title = "Run the AI agent in this profile with its instruction";
+    runBtn.onclick = async () => {
+      logEl.textContent = "";
+      appendLog(`▶ Agent starting on ${p.name} (${p.dir})`);
+      $("agent-controls").classList.remove("hidden");
+      $("agent-status").textContent = `Running on ${p.name}…`;
+      const res = await window.api.runAgent({ profileDir: p.dir });
+      if (!res.ok && res.error) appendLog(`✗ ${res.error}`);
+      $("agent-controls").classList.add("hidden");
+      lastSignature = "";
+      await refresh();
+    };
+
+    const editBtn = el("button", "remove",
+      expandedDirs.has(p.dir) ? "Close" : "Edit");
+    editBtn.title = "Location, primary location, note, per-profile instruction";
+    editBtn.onclick = () => {
+      expandedDirs.has(p.dir) ? expandedDirs.delete(p.dir) : expandedDirs.add(p.dir);
+      render();
+    };
+
+    const removeBtn = el("button", "remove", "Remove");
     removeBtn.title = "Remove from this list only — does not delete the Chrome profile";
     removeBtn.onclick = async () => {
       await window.api.removeProfile({ profileDir: p.dir });
+      lastSignature = "";
       await refresh();
-// Keep button states live: a profile opened/closed outside the portal
-// (or closed after opening here) updates its button within seconds.
-setInterval(refresh, 4000);
     };
 
-    row.append(openBtn, removeBtn);
+    row.append(openBtn, runBtn, editBtn, removeBtn);
+    wrap.append(row);
+    if (expandedDirs.has(p.dir)) wrap.append(editPanel(p));
   } else {
-    const recoverBtn = document.createElement("button");
-    recoverBtn.className = "open";
-    recoverBtn.textContent = "Recover";
+    const recoverBtn = el("button", "open", "Recover");
     recoverBtn.title = "Bring this profile back to the main list";
     recoverBtn.onclick = async () => {
       await window.api.restoreProfile({ profileDir: p.dir });
+      lastSignature = "";
       await refresh();
-// Keep button states live: a profile opened/closed outside the portal
-// (or closed after opening here) updates its button within seconds.
-setInterval(refresh, 4000);
     };
     row.append(recoverBtn);
+    wrap.append(row);
   }
-  return row;
+  return wrap;
+}
+
+function renderHistory(history) {
+  const wrap = $("history");
+  wrap.innerHTML = "";
+  if (!history?.length) { wrap.append(el("p", "muted small", "No runs yet.")); return; }
+  for (const h of history) {
+    const item = el("div", "history-item");
+    item.append(el("div", "small",
+      `${new Date(h.at).toLocaleString()} · ${h.profileName} · ${h.status} · ${h.source} instruction`));
+    if (h.summary) item.append(el("div", "muted small", h.summary));
+    if (h.output) {
+      const pre = el("pre", "log", h.output);
+      item.append(pre);
+    }
+    wrap.append(item);
+  }
 }
 
 function render() {
   tabProfiles.classList.toggle("active", tab === "profiles");
   tabRemoved.classList.toggle("active", tab === "removed");
-  removedCountEl.textContent = removedProfiles.length
-    ? `(${removedProfiles.length})`
-    : "";
-
+  removedCountEl.textContent = removedProfiles.length ? `(${removedProfiles.length})` : "";
   const source = tab === "profiles" ? profiles : removedProfiles;
-  metaEl.textContent =
-    tab === "profiles"
-      ? `${profiles.length} profile(s)`
-      : `${removedProfiles.length} removed profile(s) — recover any of them back to the main list.`;
-
+  metaEl.textContent = tab === "profiles"
+    ? `${profiles.length} profile(s)`
+    : `${removedProfiles.length} removed profile(s) — recover any of them back to the main list.`;
   const q = searchEl.value.trim().toLowerCase();
-  const shown = source.filter(
-    (p) =>
-      !q ||
-      p.name.toLowerCase().includes(q) ||
-      (p.email || "").toLowerCase().includes(q) ||
-      p.dir.toLowerCase().includes(q)
-  );
+  const shown = source.filter((p) =>
+    !q || p.name.toLowerCase().includes(q) ||
+    (p.email || "").toLowerCase().includes(q) ||
+    p.dir.toLowerCase().includes(q) ||
+    (p.fields?.location || "").toLowerCase().includes(q) ||
+    (p.fields?.note || "").toLowerCase().includes(q));
   listEl.innerHTML = "";
   if (!shown.length) {
-    listEl.innerHTML = `<p class="muted">${
-      tab === "removed" ? "No removed profiles." : "No profiles to show."
-    }</p>`;
+    listEl.innerHTML = `<p class="muted">${tab === "removed" ? "No removed profiles." : "No profiles to show."}</p>`;
     return;
   }
   for (const p of shown) listEl.append(profileRow(p));
 }
 
 let lastSignature = "";
+let settingsLoaded = false;
 async function refresh() {
   const state = await window.api.getState();
   profiles = state.profiles;
   removedProfiles = state.removedProfiles;
-  // Re-render only when something visible changed (profile list or any
-  // open/closed state), so polling doesn't disturb typing or clicks.
+  agentRunningDir = state.agentRunningDir;
+  if (!settingsLoaded) {
+    settingsLoaded = true;
+    $("global-instruction").value = state.globalInstruction || "";
+    $("gemini-model").value = state.geminiModel || "gemini-2.5-flash";
+    $("agent-max-steps").value = state.agentMaxSteps || 25;
+    $("agent-settings-status").textContent = state.hasGeminiKey
+      ? "Gemini key saved ✓" : "No Gemini key saved yet";
+  }
+  renderHistory(state.runHistory);
   const signature = JSON.stringify(
-    [...profiles, ...removedProfiles].map((p) => [p.dir, p.name, !!p.open])
+    [...profiles, ...removedProfiles].map((p) =>
+      [p.dir, p.name, !!p.open, p.fields, p.instructionSource, agentRunningDir])
   );
-  if (signature !== lastSignature) {
+  // Don't re-render while user is editing a panel (would lose typing).
+  const editing = document.activeElement?.closest?.(".edit-panel, #agent-panel");
+  if (signature !== lastSignature && !editing) {
     lastSignature = signature;
     render();
   }
 }
+
+$("save-agent-settings").onclick = async () => {
+  await window.api.saveGlobalInstruction({
+    instruction: $("global-instruction").value,
+  });
+  const res = await window.api.saveGeminiSettings({
+    apiKey: $("gemini-key").value,
+    model: $("gemini-model").value,
+    maxSteps: Number($("agent-max-steps").value),
+  });
+  $("gemini-key").value = "";
+  $("agent-settings-status").textContent = res.hasGeminiKey
+    ? "Saved ✓ (key stored encrypted)" : "Saved — but no Gemini key yet";
+  lastSignature = "";
+  await refresh();
+};
+
+$("stop-agent").onclick = () => window.api.stopAgent();
+$("resume-agent").onclick = async () => {
+  await window.api.resumeAgent();
+  $("resume-agent").classList.add("hidden");
+  agentPaused = false;
+};
+$("approval-yes").onclick = async () => {
+  $("approval-bar").classList.add("hidden");
+  await window.api.agentApprovalResponse({ approved: true });
+};
+$("approval-no").onclick = async () => {
+  $("approval-bar").classList.add("hidden");
+  await window.api.agentApprovalResponse({ approved: false });
+};
+
+window.api.onAgentLog(({ line }) => appendLog(line));
+window.api.onAgentState(({ state }) => {
+  agentPaused = state === "paused";
+  $("resume-agent").classList.toggle("hidden", !agentPaused);
+  $("agent-status").textContent =
+    state === "paused" ? "Paused — do the manual step in Chrome, then Resume."
+    : state === "running" ? "Running…" : "";
+});
+window.api.onAgentApproval(({ actionText }) => {
+  $("approval-text").textContent = `Agent wants to: ${actionText} — approve?`;
+  $("approval-bar").classList.remove("hidden");
+});
+window.api.onAgentDone((r) => {
+  appendLog(`■ ${r.status}${r.summary ? ": " + r.summary : ""}`);
+  if (r.output) appendLog(`Output:\n${r.output}`);
+  $("agent-controls").classList.add("hidden");
+  lastSignature = "";
+  refresh();
+});
 
 tabProfiles.onclick = () => { tab = "profiles"; render(); };
 tabRemoved.onclick = () => { tab = "removed"; render(); };
 searchEl.addEventListener("input", render);
 
 refresh();
-// Keep button states live: a profile opened/closed outside the portal
-// (or closed after opening here) updates its button within seconds.
 setInterval(refresh, 4000);
