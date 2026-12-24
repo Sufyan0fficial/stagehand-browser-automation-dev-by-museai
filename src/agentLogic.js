@@ -7,6 +7,23 @@
  * Per-profile instruction (if set) wins; otherwise the global one.
  * Returns { instruction, source: "profile" | "global" | "none" }.
  */
+// Max agent steps: a safety brake only — if the planner loops forever
+// (same action repeated, page never changes), every step burns 2+ Gemini
+// API calls, so an unbounded run can eat the whole daily free quota.
+// Default 100 (was 25; user hit it mid-task 2026-12-25). The user can
+// raise it up to 1000 in the AI panel, or set 0 = unlimited (warning in
+// UI: only Stop / quota exhaustion will end such a run).
+export const DEFAULT_AGENT_MAX_STEPS = 100;
+export const MAX_AGENT_MAX_STEPS = 1000;
+
+/** Normalize a max-steps value: 0 = unlimited, else clamp 1..1000. */
+export function normalizeMaxSteps(raw) {
+  if (raw === 0 || raw === "0") return 0; // explicit unlimited
+  const n = Math.floor(Number(raw));
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_AGENT_MAX_STEPS;
+  return Math.min(MAX_AGENT_MAX_STEPS, n);
+}
+
 export function resolveInstruction(globalInstruction, profileInstruction) {
   const perProfile = String(profileInstruction || "").trim();
   if (perProfile) return { instruction: perProfile, source: "profile" };

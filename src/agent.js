@@ -22,6 +22,8 @@ import {
   isTransientError,
   transientRetryPlan,
   DEFAULT_GEMINI_MODEL,
+  DEFAULT_AGENT_MAX_STEPS,
+  normalizeMaxSteps,
 } from "./agentLogic.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -84,11 +86,12 @@ export async function runAgent({
   apiKey,
   apiKeys,
   model = DEFAULT_GEMINI_MODEL,
-  maxSteps = 25,
+  maxSteps: maxStepsRaw = DEFAULT_AGENT_MAX_STEPS,
   control,
   log = () => {},
   onState = () => {},
 }) {
+  const maxSteps = normalizeMaxSteps(maxStepsRaw);
   const launcherDir = prepareIsolatedUserDataDir(
     realUserDataDir,
     profile.dir,
@@ -291,13 +294,16 @@ export async function runAgent({
       });
     }
     log("Stagehand connected (Gemini). Agent starting…");
+    log(maxSteps === 0
+      ? "Max steps: UNLIMITED (0) — run sirf task complete / Stop / quota khatam honay par rukega."
+      : `Max steps: ${maxSteps} (safety limit — infinite loop aur API quota burn se bachao ke liye; AI panel se barha sakte ho, 0 = unlimited).`);
     onState("running");
 
     const pages = await browser.context.pages();
     const page = pages[0] || (await browser.context.newPage());
     try { await browser.context.setActivePage(page); } catch {}
 
-    for (let step = 1; step <= maxSteps; step++) {
+    for (let step = 1; maxSteps === 0 || step <= maxSteps; step++) {
       if (control.stopped) {
         return { status: "stopped", output: extracted.join("\n"), summary: "Stopped by user.", steps: step - 1 };
       }
@@ -374,10 +380,17 @@ export async function runAgent({
         continue;
       }
     }
+    const summary =
+      `Reached max steps (${maxSteps}) without finishing. ` +
+      `Ye safety limit hai taake agent infinite loop mein API quota na kha jaye. ` +
+      `Barhana hai to AI panel mein "Max steps" barha kar Save karo (1000 tak, ya 0 = unlimited), ` +
+      `phir isi profile par dobara Run Agent dabao — Chrome window open chhodi hai, ` +
+      `agent wahi se resume karega jahan ruka tha.`;
+    log(`⚠ ${summary}`);
     return {
       status: "max_steps",
       output: extracted.join("\n"),
-      summary: `Reached max steps (${maxSteps}) without finishing.`,
+      summary,
       steps: maxSteps,
     };
   } finally {

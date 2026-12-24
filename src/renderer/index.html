@@ -26,10 +26,14 @@
     <div class="settings-row">
       <select id="gemini-model" title="Gemini model"></select>
       <input id="gemini-model-custom" type="text" placeholder="custom model id, e.g. gemini-3.5-flash-lite" title="Custom Gemini model" class="hidden" />
-      <input id="agent-max-steps" type="number" min="1" max="100" title="Max agent steps" />
       <button id="save-agent-settings" class="open">Save</button>
       <span id="agent-settings-status" class="muted small"></span>
     </div>
+    <div class="settings-row max-steps-row">
+      <label class="field-label" for="agent-max-steps"><b>Max steps</b> (default 100)</label>
+      <input id="agent-max-steps" type="number" min="0" max="1000" step="1" title="Max agent steps (0 = unlimited)" />
+    </div>
+    <p class="muted small" id="max-steps-hint">Ye sirf <b>safety limit</b> hai: agar agent kisi page par atak kar ek hi action dohrata rahe (infinite loop), to har step 2+ API calls khata hai aur din bhar ki free quota khatam ho sakti hai — is liye run yahan ruk jata hai. Lamba task hai to isay <b>1000 tak</b> barha do, ya <b>0 = unlimited</b> kar do. <span id="max-steps-warning" class="hidden"><b>⚠ Unlimited:</b> run sirf task complete honay, Stop dabane, ya quota khatam honay par rukega.</span> Limit hit ho jaye to Chrome open rehti hai — value barha kar Save karo aur dobara <b>Run Agent</b> dabao, agent wahi se resume karega.</p>
     <p class="muted small" id="model-hint">Free API key par <b>gemini-3.5-flash-lite</b> ya <b>gemini-3.1-flash-lite</b> rakho — dono ki free quota <b>500 requests/day</b> hai. Dhyaan do: purana <b>gemini-2.5-flash-lite sirf 20/day</b> hai, aur 2.0 models / Pro ka free quota 0 hai. Agent har step par 2+ API calls karta hai, to 20/day wala model ek task mein khatam ho sakta hai. Exact limit AI Studio ke rate-limit page par dikhti hai (reset dopahar ~1 baje PKT).</p>
     <div id="agent-controls" class="hidden">
       <button id="stop-agent" class="remove">Stop Agent</button>

@@ -10,6 +10,9 @@ import {
   GEMINI_MODEL_GROUPS,
   KNOWN_GEMINI_MODELS,
   DEFAULT_GEMINI_MODEL,
+  DEFAULT_AGENT_MAX_STEPS,
+  MAX_AGENT_MAX_STEPS,
+  normalizeMaxSteps,
 } from "../src/agentLogic.js";
 
 test("resolveInstruction: per-profile wins over global", () => {
@@ -207,4 +210,23 @@ test("transientRetryPlan: 5s retry same, then 15s/30s advance model/key", () => 
   assert.deepEqual(transientRetryPlan(1), { action: "advance", delayMs: 15000 });
   assert.deepEqual(transientRetryPlan(2), { action: "advance", delayMs: 30000 });
   assert.deepEqual(transientRetryPlan(9), { action: "advance", delayMs: 30000 });
+});
+
+test("normalizeMaxSteps: default 100, 0 = unlimited, clamp 1..1000", () => {
+  // User hit the old 25-step limit mid-task 2026-12-25 and asked why.
+  assert.equal(DEFAULT_AGENT_MAX_STEPS, 100);
+  assert.equal(MAX_AGENT_MAX_STEPS, 1000);
+  assert.equal(normalizeMaxSteps(undefined), 100);
+  assert.equal(normalizeMaxSteps(null), 100);
+  assert.equal(normalizeMaxSteps(""), 100);
+  assert.equal(normalizeMaxSteps("abc"), 100);
+  assert.equal(normalizeMaxSteps(-5), 100);
+  assert.equal(normalizeMaxSteps(0), 0); // unlimited, must survive save
+  assert.equal(normalizeMaxSteps("0"), 0);
+  assert.equal(normalizeMaxSteps(25), 25); // user may still choose it
+  assert.equal(normalizeMaxSteps(100), 100);
+  assert.equal(normalizeMaxSteps(500), 500);
+  assert.equal(normalizeMaxSteps(1000), 1000);
+  assert.equal(normalizeMaxSteps(99999), 1000);
+  assert.equal(normalizeMaxSteps(50.9), 50);
 });

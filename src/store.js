@@ -22,7 +22,8 @@ const DEFAULTS = {
   geminiModel: "gemini-3.5-flash-lite", // free-tier friendly default (500/day)
   geminiApiKeyEnc: "", // legacy single key, migrated into geminiApiKeysEnc
   geminiApiKeysEnc: [], // [{ id, enc, hint }] hint = last 4 chars only
-  agentMaxSteps: 25,
+  agentMaxSteps: 100, // safety brake vs infinite loop / quota burn; 0 = unlimited
+  agentMaxStepsVersion: 0, // main migrates old default 25 -> 100 once, then sets 2
   runHistory: [], // [{ at, profileDir, profileName, source, status, summary, output }]
 };
 

@@ -16,6 +16,8 @@ import {
   applyProfileFields,
   GEMINI_MODEL_GROUPS,
   DEFAULT_GEMINI_MODEL,
+  DEFAULT_AGENT_MAX_STEPS,
+  normalizeMaxSteps,
 } from "./agentLogic.js";
 import { runAgent } from "./agent.js";
 
@@ -77,6 +79,23 @@ function createWindow() {
 app.whenReady().then(createWindow);
 app.on("window-all-closed", () => app.quit());
 
+// Max steps: default 100 (raised from 25 on 2026-12-25 after the user
+// hit the old limit mid-task). One-time migration: a saved value of
+// exactly the old default (25) with no version flag becomes 100; after
+// that, whatever the user sets (incl. 25 again, or 0 = unlimited)
+// persists untouched.
+function resolveAgentMaxSteps(settings) {
+  if (settings.agentMaxStepsVersion !== 2) {
+    if (settings.agentMaxSteps === undefined || settings.agentMaxSteps === 25) {
+      settings.agentMaxSteps = DEFAULT_AGENT_MAX_STEPS;
+    }
+    settings.agentMaxStepsVersion = 2;
+    settings.agentMaxSteps = normalizeMaxSteps(settings.agentMaxSteps);
+    saveSettings(settings);
+  }
+  return normalizeMaxSteps(settings.agentMaxSteps);
+}
+
 // List Chrome profiles, minus any the user removed from this portal.
 // "Remove" only hides a profile here — it never deletes the Chrome
 // profile itself.
@@ -104,7 +123,7 @@ ipcMain.handle("get-state", () => {
     geminiModelGroups: GEMINI_MODEL_GROUPS,
     hasGeminiKey: ensureGeminiKeys(settings).length > 0,
     geminiKeys: maskedKeys(settings),
-    agentMaxSteps: settings.agentMaxSteps || 25,
+    agentMaxSteps: resolveAgentMaxSteps(settings),
     runHistory: (settings.runHistory || []).slice(0, 20),
     agentRunningDir,
   };
@@ -181,11 +200,19 @@ ipcMain.handle("save-gemini-settings", (_e, { apiKey, model, maxSteps }) => {
   ensureGeminiKeys(settings);
   if (apiKey) addGeminiKey(settings, apiKey);
   if (model) settings.geminiModel = String(model).trim();
-  if (maxSteps) {
-    settings.agentMaxSteps = Math.min(100, Math.max(1, Number(maxSteps) || 25));
+  // NB: maxSteps 0 is a real value (unlimited) — must not be skipped
+  // by a truthiness check.
+  if (maxSteps !== undefined && maxSteps !== null && maxSteps !== "") {
+    settings.agentMaxSteps = normalizeMaxSteps(maxSteps);
+    settings.agentMaxStepsVersion = 2;
   }
   saveSettings(settings);
-  return { ok: true, hasGeminiKey: settings.geminiApiKeysEnc.length > 0, geminiKeys: maskedKeys(settings) };
+  return {
+    ok: true,
+    hasGeminiKey: settings.geminiApiKeysEnc.length > 0,
+    geminiKeys: maskedKeys(settings),
+    agentMaxSteps: resolveAgentMaxSteps(settings),
+  };
 });
 
 function addGeminiKey(settings, apiKey) {
@@ -256,7 +283,7 @@ ipcMain.handle("run-agent", async (_e, { profileDir }) => {
       chromeExe: chromeExecutable(),
       apiKeys,
       model: settings.geminiModel || DEFAULT_GEMINI_MODEL,
-      maxSteps: settings.agentMaxSteps || 25,
+      maxSteps: resolveAgentMaxSteps(settings),
       control: agentControl,
       log,
       onState: (state) =>

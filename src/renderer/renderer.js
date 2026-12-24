@@ -318,7 +318,8 @@ async function refresh() {
     settingsLoaded = true;
     $("global-instruction").value = state.globalInstruction || "";
     buildModelDropdown(state.geminiModelGroups, state.geminiModel || "gemini-3.5-flash-lite");
-    $("agent-max-steps").value = state.agentMaxSteps || 25;
+    $("agent-max-steps").value = state.agentMaxSteps ?? 100;
+    updateMaxStepsWarning();
     geminiKeys = state.geminiKeys || [];
     renderKeys();
     $("agent-settings-status").textContent = state.hasGeminiKey
@@ -341,6 +342,12 @@ async function refresh() {
   }
 }
 
+function updateMaxStepsWarning() {
+  $("max-steps-warning").classList.toggle(
+    "hidden", Number($("agent-max-steps").value) !== 0);
+}
+$("agent-max-steps").addEventListener("input", updateMaxStepsWarning);
+
 $("save-agent-settings").onclick = async () => {
   await window.api.saveGlobalInstruction({
     instruction: $("global-instruction").value,
@@ -351,8 +358,13 @@ $("save-agent-settings").onclick = async () => {
   });
   geminiKeys = res.geminiKeys || geminiKeys;
   renderKeys();
+  if (res.agentMaxSteps !== undefined) {
+    $("agent-max-steps").value = res.agentMaxSteps;
+    updateMaxStepsWarning();
+  }
   $("agent-settings-status").textContent = res.hasGeminiKey
-    ? "Saved ✓" : "Saved — but no Gemini key yet (Add Key se add karo)";
+    ? `Saved ✓ (max steps: ${res.agentMaxSteps === 0 ? "unlimited" : res.agentMaxSteps})`
+    : "Saved — but no Gemini key yet (Add Key se add karo)";
   lastSignature = "";
   await refresh();
 };
