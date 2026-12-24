@@ -20,12 +20,12 @@
     <div class="settings-row">
       <input id="gemini-key" type="password" placeholder="Gemini API key (saved encrypted, local only)" />
       <select id="gemini-model" title="Gemini model"></select>
-      <input id="gemini-model-custom" type="text" placeholder="custom model id, e.g. gemini-2.5-flash-lite" title="Custom Gemini model" class="hidden" />
+      <input id="gemini-model-custom" type="text" placeholder="custom model id, e.g. gemini-3.5-flash-lite" title="Custom Gemini model" class="hidden" />
       <input id="agent-max-steps" type="number" min="1" max="100" title="Max agent steps" />
       <button id="save-agent-settings" class="open">Save</button>
       <span id="agent-settings-status" class="muted small"></span>
     </div>
-    <p class="muted small" id="model-hint">Free API key use kar rahe ho to <b>Free tier friendly</b> category ka model rakho (Flash-Lite) — is ki free quota sab se zyada hoti hai, is liye rate limit dair se lagti hai. Agent har step par 2+ API calls karta hai, to Flash/Pro par free quota jaldi khatam ho jata hai. Exact limit Google AI Studio ke rate-limit page par dikhti hai.</p>
+    <p class="muted small" id="model-hint">Free API key par <b>gemini-3.5-flash-lite</b> ya <b>gemini-3.1-flash-lite</b> rakho — dono ki free quota <b>500 requests/day</b> hai. Dhyaan do: purana <b>gemini-2.5-flash-lite sirf 20/day</b> hai, aur 2.0 models / Pro ka free quota 0 hai. Agent har step par 2+ API calls karta hai, to 20/day wala model ek task mein khatam ho sakta hai. Exact limit AI Studio ke rate-limit page par dikhti hai (reset dopahar ~1 baje PKT).</p>
     <div id="approval-bar" class="approval hidden">
       <span id="approval-text"></span>
       <button id="approval-yes" class="open">Approve</button>

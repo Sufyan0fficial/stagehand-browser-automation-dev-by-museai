@@ -108,37 +108,43 @@ export function parsePlannerResponse(text) {
 }
 
 // ---- Gemini model catalogue (grouped for the settings dropdown) ----
-// Free-tier quotas are per Google Cloud project (not per key), reset at
-// midnight Pacific, and Google does not publish exact free numbers for
-// most text models — AI Studio's rate-limit page shows the project's
-// live limits. Flash-Lite models consistently get the highest free
-// quota, so they are the recommended default for a free API key: the
-// agent makes 2+ calls per step (planner + Stagehand act/extract), so
-// quota burns fast on Flash/Pro.
-export const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite";
+// Free-tier quotas are per Google Cloud project (not per key) and reset
+// at midnight Pacific. Numbers below are from the user's own AI Studio
+// rate-limit page (2026-12-25) — Google does not publish one fixed
+// table, so treat them as this project's current limits, not a promise:
+//   Gemini 3.5 Flash Lite  15 RPM / 500 RPD
+//   Gemini 3.1 Flash Lite  15 RPM / 500 RPD
+//   Gemini 2.5 Flash Lite  10 RPM /  20 RPD  (older lite, low quota!)
+//   Gemini 3.8/3.6/3 Flash, Helium, Hydrogen  5 RPM / 20 RPD
+//   Gemini 2.0 Flash, 2.0 Flash Lite, 3.1 Pro  0 / 0 (no free quota)
+// The agent makes 2+ calls per step (planner + Stagehand act/extract),
+// so a 20/day model can burn its whole free quota in one task — only
+// the 500/day Flash-Lite models are practical on a free API key.
+export const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
 export const GEMINI_MODEL_GROUPS = [
   {
-    label: "Free tier friendly — recommended for free API key (highest free quota, limit late lagti hai)",
+    label: "Free tier friendly — 500 requests/day (recommended for free API key)",
     models: [
-      { id: "gemini-2.5-flash-lite", label: "gemini-2.5-flash-lite — best free quota, fast (recommended)" },
-      { id: "gemini-3.1-flash-lite", label: "gemini-3.1-flash-lite — newer lite, high free quota" },
-      { id: "gemini-2.0-flash-lite", label: "gemini-2.0-flash-lite — older lite, high free quota" },
-      { id: "gemini-2.0-flash", label: "gemini-2.0-flash — older flash" },
+      { id: "gemini-3.5-flash-lite", label: "gemini-3.5-flash-lite — 15/min, 500/day free (recommended)" },
+      { id: "gemini-3.1-flash-lite", label: "gemini-3.1-flash-lite — 15/min, 500/day free" },
     ],
   },
   {
-    label: "Balanced — smarter, but free quota khatam jaldi hota hai",
+    label: "Low free quota — sirf 20 requests/day (ek task mein khatam ho sakta hai)",
     models: [
-      { id: "gemini-2.5-flash", label: "gemini-2.5-flash — balanced" },
-      { id: "gemini-3-flash-preview", label: "gemini-3-flash-preview — newer flash (preview)" },
-      { id: "gemini-3.5-flash", label: "gemini-3.5-flash — newer flash" },
+      { id: "gemini-2.5-flash-lite", label: "gemini-2.5-flash-lite — 10/min, sirf 20/day free ⚠" },
+      { id: "gemini-3-flash-preview", label: "gemini-3-flash-preview — 5/min, 20/day free (preview)" },
+      { id: "gemini-3.5-flash", label: "gemini-3.5-flash — Flash class, ~20/day free" },
+      { id: "gemini-2.5-flash", label: "gemini-2.5-flash — balanced, low free quota" },
     ],
   },
   {
-    label: "Pro / paid — low or no free quota",
+    label: "Pro / paid — no free quota (0/day on free tier)",
     models: [
-      { id: "gemini-2.5-pro", label: "gemini-2.5-pro — smartest, very low free quota" },
-      { id: "gemini-3.1-pro-preview", label: "gemini-3.1-pro-preview — pro preview, paid" },
+      { id: "gemini-2.5-pro", label: "gemini-2.5-pro — smartest, paid / very low free quota" },
+      { id: "gemini-3.1-pro-preview", label: "gemini-3.1-pro-preview — 0/day free, paid only" },
+      { id: "gemini-2.0-flash", label: "gemini-2.0-flash — 0/day free, paid only" },
+      { id: "gemini-2.0-flash-lite", label: "gemini-2.0-flash-lite — 0/day free, paid only" },
     ],
   },
 ];

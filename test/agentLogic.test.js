@@ -93,11 +93,23 @@ test("detectProfileChromeState: main vs launcher vs child processes", () => {
   assert.deepEqual(detectProfileChromeState([], opts), { mainOpen: false, launcherOpen: false });
 });
 
-test("Gemini model groups: free-friendly first, default is flash-lite", () => {
+test("Gemini model groups: 500/day flash-lite first, default 3.5-flash-lite", () => {
+  // Per user's AI Studio rate-limit table (2026-12-25): 3.5/3.1 Flash
+  // Lite = 500 RPD, 2.5 Flash Lite = only 20 RPD, 2.0/3.1 Pro = 0 RPD.
   assert.match(GEMINI_MODEL_GROUPS[0].label, /Free tier friendly/);
-  assert.equal(DEFAULT_GEMINI_MODEL, "gemini-2.5-flash-lite");
+  assert.match(GEMINI_MODEL_GROUPS[0].label, /500/);
+  assert.equal(DEFAULT_GEMINI_MODEL, "gemini-3.5-flash-lite");
+  assert.equal(GEMINI_MODEL_GROUPS[0].models[0].id, "gemini-3.5-flash-lite");
+  assert.ok(GEMINI_MODEL_GROUPS[0].models.some((m) => m.id === "gemini-3.1-flash-lite"));
+  assert.ok(!GEMINI_MODEL_GROUPS[0].models.some((m) => m.id === "gemini-2.5-flash-lite"));
+  const low = GEMINI_MODEL_GROUPS.find((g) => /20/.test(g.label));
+  assert.ok(low.models.some((m) => m.id === "gemini-2.5-flash-lite"));
+  const paid = GEMINI_MODEL_GROUPS[GEMINI_MODEL_GROUPS.length - 1];
+  assert.match(paid.label, /no free quota/i);
+  for (const id of ["gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-3.1-pro-preview"]) {
+    assert.ok(paid.models.some((m) => m.id === id), id);
+  }
   assert.ok(KNOWN_GEMINI_MODELS.includes(DEFAULT_GEMINI_MODEL));
-  assert.ok(GEMINI_MODEL_GROUPS[0].models.some((m) => m.id === "gemini-2.5-flash-lite"));
   assert.ok(KNOWN_GEMINI_MODELS.includes("gemini-2.5-pro"));
   assert.equal(new Set(KNOWN_GEMINI_MODELS).size, KNOWN_GEMINI_MODELS.length);
 });

@@ -19,7 +19,7 @@ const DEFAULTS = {
   // AI task agent (Stagehand + Gemini)
   globalInstruction: "",
   profileFields: {}, // profileDir -> { location, primaryLocation, note, instruction }
-  geminiModel: "gemini-2.5-flash-lite", // free-tier friendly default
+  geminiModel: "gemini-3.5-flash-lite", // free-tier friendly default (500/day)
   geminiApiKeyEnc: "",
   agentMaxSteps: 25,
   runHistory: [], // [{ at, profileDir, profileName, source, status, summary, output }]

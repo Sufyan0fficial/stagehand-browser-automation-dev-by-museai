@@ -240,6 +240,25 @@ function buildModelDropdown(groups, selected) {
     $("gemini-model-custom").value = selected;
     $("gemini-model-custom").classList.remove("hidden");
   }
+  updateModelHint();
+}
+// Warn when the selected model has low/no free quota (e.g. an old saved
+// gemini-2.5-flash-lite = only 20/day) and point to the 500/day models.
+function updateModelHint() {
+  const hint = $("model-hint");
+  if (!hint) return;
+  const model = selectedModel();
+  const lowQuota = ["gemini-2.5-flash-lite", "gemini-3-flash-preview",
+    "gemini-3.5-flash", "gemini-2.5-flash"];
+  const noQuota = ["gemini-2.0-flash", "gemini-2.0-flash-lite",
+    "gemini-3.1-pro-preview", "gemini-2.5-pro"];
+  if (lowQuota.includes(model)) {
+    hint.innerHTML = `⚠ <b>${model}</b> ki free quota sirf <b>~20 requests/day</b> hai — agent ek task mein hi khatam kar sakta hai. Free key ke liye <b>gemini-3.5-flash-lite</b> (500/day) select karke Save karo.`;
+  } else if (noQuota.includes(model)) {
+    hint.innerHTML = `⚠ <b>${model}</b> ka free quota <b>0/day</b> hai (paid only) — free key par 429 error ayega. <b>gemini-3.5-flash-lite</b> (500/day free) select karke Save karo.`;
+  } else {
+    hint.innerHTML = `Free API key par <b>gemini-3.5-flash-lite</b> ya <b>gemini-3.1-flash-lite</b> rakho — dono ki free quota <b>500 requests/day</b> hai. Purana gemini-2.5-flash-lite sirf 20/day hai. Agent har step par 2+ API calls karta hai. Exact limit AI Studio ke rate-limit page par dikhti hai (reset dopahar ~1 baje PKT).`;
+  }
 }
 function selectedModel() {
   const sel = $("gemini-model");
@@ -250,6 +269,7 @@ function selectedModel() {
 $("gemini-model").onchange = () => {
   $("gemini-model-custom").classList.toggle(
     "hidden", $("gemini-model").value !== "__custom__");
+  updateModelHint();
 };
 
 let lastSignature = "";
@@ -262,7 +282,7 @@ async function refresh() {
   if (!settingsLoaded) {
     settingsLoaded = true;
     $("global-instruction").value = state.globalInstruction || "";
-    buildModelDropdown(state.geminiModelGroups, state.geminiModel || "gemini-2.5-flash-lite");
+    buildModelDropdown(state.geminiModelGroups, state.geminiModel || "gemini-3.5-flash-lite");
     $("agent-max-steps").value = state.agentMaxSteps || 25;
     $("agent-settings-status").textContent = state.hasGeminiKey
       ? "Gemini key saved ✓" : "No Gemini key saved yet";
