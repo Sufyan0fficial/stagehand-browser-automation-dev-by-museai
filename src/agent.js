@@ -6,11 +6,19 @@
 // the loop lives here: page state -> Gemini JSON action -> execute ->
 // repeat until done / need_user / max steps / user stops.
 import { localBrowser, Stagehand } from "@browserbasehq/stagehand";
-import { prepareIsolatedUserDataDir } from "./profiles.js";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  prepareIsolatedUserDataDir,
+  chromeCommandLines,
+  killLauncherChrome,
+} from "./profiles.js";
 import {
   buildPlannerPrompt,
   parsePlannerResponse,
   needsApproval,
+  detectProfileChromeState,
+  DEFAULT_GEMINI_MODEL,
 } from "./agentLogic.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -68,7 +76,7 @@ export async function runAgent({
   launcherBaseDir,
   chromeExe,
   apiKey,
-  model = "gemini-2.5-flash",
+  model = DEFAULT_GEMINI_MODEL,
   maxSteps = 25,
   control,
   requestApproval = async () => true,
@@ -80,30 +88,124 @@ export async function runAgent({
     profile.dir,
     launcherBaseDir
   );
-  log(`Launching Chrome profile "${profile.name}" (${profile.dir})…`);
-  const browser = await localBrowser.launch({
-    headless: false,
-    executablePath: chromeExe || undefined,
-    userDataDir: launcherDir,
-    preserveUserDataDir: true,
-    args: [
-      `--profile-directory=${profile.dir}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--hide-crash-restore-bubble",
-      "--disable-session-crashed-bubble",
-      "--noerrdialogs",
-    ],
+  log(`Chrome exe: ${chromeExe || "(auto-detect by Stagehand)"}`);
+  log(`Model: ${model} | Launcher dir: ${launcherDir}`);
+
+  // Preflight: the isolated launcher shares the real profile folder
+  // (junction), so if this same profile is already open in the user's
+  // normal Chrome, a second Chrome fights over the same profile files
+  // and the launch hangs until Stagehand's hardcoded 60s init deadline
+  // ("Stagehand initialization timed out after 60000ms"). Detect that
+  // up front and say exactly what to do. Never close anything for them.
+  const state0 = detectProfileChromeState(chromeCommandLines(), {
+    realUserDataDir,
+    launcherDir,
+    profileDir: profile.dir,
   });
+  log(
+    `Preflight: profile open in normal Chrome = ${state0.mainOpen}, ` +
+      `automation Chrome already running = ${state0.launcherOpen}`
+  );
+  if (state0.mainOpen) {
+    throw new Error(
+      `Profile "${profile.name}" (${profile.dir}) is already open in your normal Chrome. ` +
+        `The agent needs exclusive access to this profile's files, so close ONLY this ` +
+        `profile's Chrome window (other profiles can stay open), then click Run Agent again. ` +
+        `Nothing was closed for you.`
+    );
+  }
+
+  // If a previous agent run left this profile's automation Chrome open,
+  // reconnect to it (DevToolsActivePort in the launcher dir) instead of
+  // launching a second copy — a second launch against the same User
+  // Data dir just hands off to the running window and exits, so its
+  // debugging port never becomes ready and init times out at 60s.
+  async function tryReconnect() {
+    try {
+      const portFile = path.join(launcherDir, "DevToolsActivePort");
+      const [port] = fs.readFileSync(portFile, "utf8").trim().split("\n");
+      if (!port) return null;
+      const cdpUrl = `http://127.0.0.1:${port.trim()}`;
+      const res = await fetch(`${cdpUrl}/json/version`, {
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!res.ok) return null;
+      log(`Automation Chrome already open for this profile — reconnecting via ${cdpUrl}…`);
+      return await localBrowser.connect({ cdpUrl });
+    } catch (e) {
+      log(`Reconnect not possible (${e.message}); launching fresh.`);
+      return null;
+    }
+  }
+
+  async function launchFresh() {
+    log(`Launching Chrome profile "${profile.name}" (${profile.dir})… (Stagehand allows 60s for Chrome + CDP + extension)`);
+    const t0 = Date.now();
+    const b = await localBrowser.launch({
+      headless: false,
+      executablePath: chromeExe || undefined,
+      userDataDir: launcherDir,
+      preserveUserDataDir: true,
+      keepAlive: true,
+      args: [
+        `--profile-directory=${profile.dir}`,
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--hide-crash-restore-bubble",
+        "--disable-session-crashed-bubble",
+        "--noerrdialogs",
+      ],
+    });
+    log(`Chrome launched in ${Math.round((Date.now() - t0) / 1000)}s. CDP: ${b.cdpUrl || "?"}`);
+    return b;
+  }
+
+  let browser = await tryReconnect();
+  if (!browser) {
+    try {
+      browser = await launchFresh();
+    } catch (e) {
+      // One clean retry: clear ONLY this profile's stuck automation
+      // Chrome (matched by launcher-dir in its command line; the
+      // user's normal Chrome/other profiles are never touched), wait,
+      // and launch again. Slow first launches (antivirus scanning a
+      // big profile) often succeed on the second attempt.
+      log(`Launch failed: ${e.message}`);
+      log("Clearing any stuck automation Chrome for THIS profile only and retrying once…");
+      killLauncherChrome(launcherDir, log);
+      await sleep(3000);
+      try {
+        browser = await launchFresh();
+      } catch (e2) {
+        throw new Error(
+          `${e2.message} — Chrome for profile "${profile.name}" did not become ready in 60s even after a retry. ` +
+            `Common causes: this profile is open in normal Chrome (close that one window), ` +
+            `antivirus scanning the profile (wait a minute and retry), or a very heavy profile/extensions. ` +
+            `Send this full log if it repeats.`
+        );
+      }
+    }
+  }
 
   let stagehand = null;
+  let succeeded = false;
   const history = [];
   const extracted = [];
   try {
-    stagehand = await Stagehand.create({
-      browser,
-      model: { modelName: `google/${model}`, apiKey },
-    });
+    log("Connecting Stagehand (Gemini)…");
+    try {
+      stagehand = await Stagehand.create({
+        browser,
+        model: { modelName: `google/${model}`, apiKey },
+      });
+    } catch (e) {
+      log(`Stagehand connect failed (${e.message}); retrying once…`);
+      await sleep(3000);
+      stagehand = await Stagehand.create({
+        browser,
+        model: { modelName: `google/${model}`, apiKey },
+      });
+    }
     log("Stagehand connected (Gemini). Agent starting…");
     onState("running");
 
@@ -113,6 +215,7 @@ export async function runAgent({
 
     for (let step = 1; step <= maxSteps; step++) {
       if (control.stopped) {
+        succeeded = true;
         return { status: "stopped", output: extracted.join("\n"), summary: "Stopped by user.", steps: step - 1 };
       }
       const state = await pageState(page);
@@ -131,6 +234,7 @@ export async function runAgent({
       if (plan.action === "done") {
         const output = [plan.output, ...extracted].filter(Boolean).join("\n");
         log(`Done. ${plan.summary || ""}`);
+        succeeded = true;
         return { status: "done", output, summary: plan.summary, steps: step };
       }
 
@@ -140,6 +244,7 @@ export async function runAgent({
         control.resume = false;
         while (!control.resume && !control.stopped) await sleep(500);
         if (control.stopped) {
+          succeeded = true;
           return { status: "stopped", output: extracted.join("\n"), summary: "Stopped while paused.", steps: step };
         }
         log("Resumed by user.");
@@ -190,6 +295,7 @@ export async function runAgent({
         continue;
       }
     }
+    succeeded = true;
     return {
       status: "max_steps",
       output: extracted.join("\n"),
@@ -197,9 +303,19 @@ export async function runAgent({
       steps: maxSteps,
     };
   } finally {
-    // Close Stagehand's connection only; leave the Chrome window open so
-    // the user can see/use the result. Never kill other profiles.
+    // On success: detach only, leave this profile's Chrome window open
+    // so the user can see/use the result (next run reconnects to it).
+    // On failure: close ONLY this profile's automation Chrome so its
+    // launcher lock does not poison the next attempt. Other profiles
+    // and the user's normal Chrome are never touched.
     try { await stagehand?.close(); } catch {}
+    if (succeeded) {
+      try { await browser.disconnect(); } catch {}
+    } else {
+      log("Closing this profile's automation Chrome after the failure (other profiles untouched)…");
+      try { await browser.close(); } catch {}
+      killLauncherChrome(launcherDir, log);
+    }
     onState("idle");
   }
 }

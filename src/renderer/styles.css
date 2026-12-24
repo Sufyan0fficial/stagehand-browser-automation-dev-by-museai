@@ -49,7 +49,7 @@ textarea, .panel input[type="text"], .panel input[type="password"],
 }
 .settings-row { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
 .settings-row input { flex: 1; }
-#gemini-model { flex: 0 0 170px; }
+#gemini-model { flex: 1 1 260px; padding: 8px; border: 1px solid #cfd4da; border-radius: 8px; font-size: 14px; font-family: inherit; background: #fff; }
 #agent-max-steps { flex: 0 0 70px; }
 button.agent { background: #7b1fa2; color: #fff; }
 button.agent:disabled { opacity: .6; cursor: default; }

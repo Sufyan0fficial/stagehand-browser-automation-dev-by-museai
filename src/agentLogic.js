@@ -106,3 +106,75 @@ export function parsePlannerResponse(text) {
     reason: typeof obj.reason === "string" ? obj.reason : "",
   };
 }
+
+// ---- Gemini model catalogue (grouped for the settings dropdown) ----
+// Free-tier quotas are per Google Cloud project (not per key), reset at
+// midnight Pacific, and Google does not publish exact free numbers for
+// most text models — AI Studio's rate-limit page shows the project's
+// live limits. Flash-Lite models consistently get the highest free
+// quota, so they are the recommended default for a free API key: the
+// agent makes 2+ calls per step (planner + Stagehand act/extract), so
+// quota burns fast on Flash/Pro.
+export const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite";
+export const GEMINI_MODEL_GROUPS = [
+  {
+    label: "Free tier friendly — recommended for free API key (highest free quota, limit late lagti hai)",
+    models: [
+      { id: "gemini-2.5-flash-lite", label: "gemini-2.5-flash-lite — best free quota, fast (recommended)" },
+      { id: "gemini-3.1-flash-lite", label: "gemini-3.1-flash-lite — newer lite, high free quota" },
+      { id: "gemini-2.0-flash-lite", label: "gemini-2.0-flash-lite — older lite, high free quota" },
+      { id: "gemini-2.0-flash", label: "gemini-2.0-flash — older flash" },
+    ],
+  },
+  {
+    label: "Balanced — smarter, but free quota khatam jaldi hota hai",
+    models: [
+      { id: "gemini-2.5-flash", label: "gemini-2.5-flash — balanced" },
+      { id: "gemini-3-flash-preview", label: "gemini-3-flash-preview — newer flash (preview)" },
+      { id: "gemini-3.5-flash", label: "gemini-3.5-flash — newer flash" },
+    ],
+  },
+  {
+    label: "Pro / paid — low or no free quota",
+    models: [
+      { id: "gemini-2.5-pro", label: "gemini-2.5-pro — smartest, very low free quota" },
+      { id: "gemini-3.1-pro-preview", label: "gemini-3.1-pro-preview — pro preview, paid" },
+    ],
+  },
+];
+export const KNOWN_GEMINI_MODELS = GEMINI_MODEL_GROUPS.flatMap((g) =>
+  g.models.map((m) => m.id)
+);
+
+/**
+ * From Chrome process command lines, decide whether THIS profile is
+ * already open in the user's normal Chrome (real User Data dir) and/or
+ * in this app's isolated automation Chrome (launcher dir). Child
+ * processes (--type=...) are ignored. Path comparison is
+ * case/separator-insensitive for Windows.
+ */
+export function detectProfileChromeState(lines, { realUserDataDir, launcherDir, profileDir }) {
+  const norm = (v) => String(v || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const flag = (line, name) => {
+    const m = line.match(new RegExp(`--${name}=(?:"([^"]+)"|(\S+))`));
+    return m ? (m[1] || m[2] || "") : "";
+  };
+  let mainOpen = false;
+  let launcherOpen = false;
+  for (const line of lines || []) {
+    if (!line || typeof line !== "string") continue;
+    if (!/chrome|chromium/i.test(line)) continue;
+    if (/--type=/.test(line)) continue;
+    const udd = norm(flag(line, "user-data-dir"));
+    if (!udd) continue;
+    if (launcherDir && udd === norm(launcherDir)) launcherOpen = true;
+    if (realUserDataDir && udd === norm(realUserDataDir)) {
+      const dir = flag(line, "profile-directory");
+      // No --profile-directory on the main instance usually means the
+      // last-used/Default profile; only claim mainOpen when it matches
+      // this profile explicitly, or when this profile is Default.
+      if (dir === profileDir || (!dir && profileDir === "Default")) mainOpen = true;
+    }
+  }
+  return { mainOpen, launcherOpen };
+}

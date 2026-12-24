@@ -7,6 +7,10 @@ import {
   needsApproval,
   parsePlannerResponse,
   buildPlannerPrompt,
+  detectProfileChromeState,
+  GEMINI_MODEL_GROUPS,
+  KNOWN_GEMINI_MODELS,
+  DEFAULT_GEMINI_MODEL,
 } from "../src/agentLogic.js";
 
 test("resolveInstruction: per-profile wins over global", () => {
@@ -70,4 +74,30 @@ test("buildPlannerPrompt: includes task, context, page, history", () => {
   assert.match(p, /main shop/);
   assert.match(p, /example\.com/);
   assert.match(p, /need_user/);
+});
+
+test("detectProfileChromeState: main vs launcher vs child processes", () => {
+  const opts = {
+    realUserDataDir: "C:\\Users\\x\\AppData\\Local\\Google\\Chrome\\User Data",
+    launcherDir: "C:\\Users\\x\\AppData\\Roaming\\app\\launchers\\Default",
+    profileDir: "Default",
+  };
+  const main = ['"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="C:\\Users\\x\\AppData\\Local\\Google\\Chrome\\User Data" --profile-directory=Default'];
+  assert.deepEqual(detectProfileChromeState(main, opts), { mainOpen: true, launcherOpen: false });
+  const other = ['chrome.exe --user-data-dir="C:\\Users\\x\\AppData\\Local\\Google\\Chrome\\User Data" --profile-directory="Profile 3"'];
+  assert.deepEqual(detectProfileChromeState(other, opts), { mainOpen: false, launcherOpen: false });
+  const launcher = ['chrome.exe --remote-debugging-port=9222 --user-data-dir="C:\\Users\\x\\AppData\\Roaming\\app\\launchers\\Default" --profile-directory=Default about:blank'];
+  assert.deepEqual(detectProfileChromeState(launcher, opts), { mainOpen: false, launcherOpen: true });
+  const child = ['chrome.exe --type=renderer --user-data-dir="C:\\Users\\x\\AppData\\Local\\Google\\Chrome\\User Data" --profile-directory=Default'];
+  assert.deepEqual(detectProfileChromeState(child, opts), { mainOpen: false, launcherOpen: false });
+  assert.deepEqual(detectProfileChromeState([], opts), { mainOpen: false, launcherOpen: false });
+});
+
+test("Gemini model groups: free-friendly first, default is flash-lite", () => {
+  assert.match(GEMINI_MODEL_GROUPS[0].label, /Free tier friendly/);
+  assert.equal(DEFAULT_GEMINI_MODEL, "gemini-2.5-flash-lite");
+  assert.ok(KNOWN_GEMINI_MODELS.includes(DEFAULT_GEMINI_MODEL));
+  assert.ok(GEMINI_MODEL_GROUPS[0].models.some((m) => m.id === "gemini-2.5-flash-lite"));
+  assert.ok(KNOWN_GEMINI_MODELS.includes("gemini-2.5-pro"));
+  assert.equal(new Set(KNOWN_GEMINI_MODELS).size, KNOWN_GEMINI_MODELS.length);
 });

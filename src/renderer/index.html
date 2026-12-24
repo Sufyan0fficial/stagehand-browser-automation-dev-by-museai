@@ -19,11 +19,13 @@
       placeholder="e.g. Go to example.com, log in is already done, open Settings and turn on email notifications. Output is optional — just perform the actions."></textarea>
     <div class="settings-row">
       <input id="gemini-key" type="password" placeholder="Gemini API key (saved encrypted, local only)" />
-      <input id="gemini-model" type="text" placeholder="gemini-2.5-flash" title="Gemini model" />
+      <select id="gemini-model" title="Gemini model"></select>
+      <input id="gemini-model-custom" type="text" placeholder="custom model id, e.g. gemini-2.5-flash-lite" title="Custom Gemini model" class="hidden" />
       <input id="agent-max-steps" type="number" min="1" max="100" title="Max agent steps" />
       <button id="save-agent-settings" class="open">Save</button>
       <span id="agent-settings-status" class="muted small"></span>
     </div>
+    <p class="muted small" id="model-hint">Free API key use kar rahe ho to <b>Free tier friendly</b> category ka model rakho (Flash-Lite) — is ki free quota sab se zyada hoti hai, is liye rate limit dair se lagti hai. Agent har step par 2+ API calls karta hai, to Flash/Pro par free quota jaldi khatam ho jata hai. Exact limit Google AI Studio ke rate-limit page par dikhti hai.</p>
     <div id="approval-bar" class="approval hidden">
       <span id="approval-text"></span>
       <button id="approval-yes" class="open">Approve</button>

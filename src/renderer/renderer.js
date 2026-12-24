@@ -209,6 +209,49 @@ function render() {
   for (const p of shown) listEl.append(profileRow(p));
 }
 
+
+// Gemini model dropdown: optgroups by category (free-friendly first),
+// plus a Custom option that reveals a free-text model id field.
+function buildModelDropdown(groups, selected) {
+  const sel = $("gemini-model");
+  sel.innerHTML = "";
+  const known = new Set();
+  for (const g of groups || []) {
+    const og = document.createElement("optgroup");
+    og.label = g.label;
+    for (const m of g.models) {
+      known.add(m.id);
+      const o = document.createElement("option");
+      o.value = m.id;
+      o.textContent = m.label;
+      og.append(o);
+    }
+    sel.append(og);
+  }
+  const custom = document.createElement("option");
+  custom.value = "__custom__";
+  custom.textContent = "Custom model id…";
+  sel.append(custom);
+  if (selected && known.has(selected)) {
+    sel.value = selected;
+    $("gemini-model-custom").classList.add("hidden");
+  } else if (selected) {
+    sel.value = "__custom__";
+    $("gemini-model-custom").value = selected;
+    $("gemini-model-custom").classList.remove("hidden");
+  }
+}
+function selectedModel() {
+  const sel = $("gemini-model");
+  return sel.value === "__custom__"
+    ? $("gemini-model-custom").value.trim()
+    : sel.value;
+}
+$("gemini-model").onchange = () => {
+  $("gemini-model-custom").classList.toggle(
+    "hidden", $("gemini-model").value !== "__custom__");
+};
+
 let lastSignature = "";
 let settingsLoaded = false;
 async function refresh() {
@@ -219,7 +262,7 @@ async function refresh() {
   if (!settingsLoaded) {
     settingsLoaded = true;
     $("global-instruction").value = state.globalInstruction || "";
-    $("gemini-model").value = state.geminiModel || "gemini-2.5-flash";
+    buildModelDropdown(state.geminiModelGroups, state.geminiModel || "gemini-2.5-flash-lite");
     $("agent-max-steps").value = state.agentMaxSteps || 25;
     $("agent-settings-status").textContent = state.hasGeminiKey
       ? "Gemini key saved ✓" : "No Gemini key saved yet";
@@ -243,7 +286,7 @@ $("save-agent-settings").onclick = async () => {
   });
   const res = await window.api.saveGeminiSettings({
     apiKey: $("gemini-key").value,
-    model: $("gemini-model").value,
+    model: selectedModel(),
     maxSteps: Number($("agent-max-steps").value),
   });
   $("gemini-key").value = "";

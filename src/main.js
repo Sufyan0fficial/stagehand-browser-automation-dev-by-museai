@@ -14,6 +14,8 @@ import {
   resolveInstruction,
   normalizeProfileFields,
   applyProfileFields,
+  GEMINI_MODEL_GROUPS,
+  DEFAULT_GEMINI_MODEL,
 } from "./agentLogic.js";
 import { runAgent } from "./agent.js";
 
@@ -76,7 +78,8 @@ ipcMain.handle("get-state", () => {
     profiles: all.filter((p) => !hidden.has(p.dir)),
     removedProfiles: all.filter((p) => hidden.has(p.dir)),
     globalInstruction: settings.globalInstruction || "",
-    geminiModel: settings.geminiModel || "gemini-2.5-flash",
+    geminiModel: settings.geminiModel || DEFAULT_GEMINI_MODEL,
+    geminiModelGroups: GEMINI_MODEL_GROUPS,
     hasGeminiKey: !!settings.geminiApiKeyEnc,
     agentMaxSteps: settings.agentMaxSteps || 25,
     runHistory: (settings.runHistory || []).slice(0, 20),
@@ -205,7 +208,7 @@ ipcMain.handle("run-agent", async (_e, { profileDir }) => {
       launcherBaseDir: app.getPath("userData"),
       chromeExe: chromeExecutable(),
       apiKey,
-      model: settings.geminiModel || "gemini-2.5-flash",
+      model: settings.geminiModel || DEFAULT_GEMINI_MODEL,
       maxSteps: settings.agentMaxSteps || 25,
       control: agentControl,
       requestApproval,
