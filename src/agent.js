@@ -31,7 +31,8 @@ import {
   originOf, locatorKey, cachePut, cacheRecord, makeWorkflow,
   substituteVariables, createUsageTracker,
   evaluateGate, gateOutcome, isRpcClosedError, describeAction, sanitizePlan,
-  buildResumeHistory,
+  buildResumeHistory, verifyFor, evaluateVerification, createWorkflowState,
+  resolveStateReferences, finalStatus, verificationReport,
 } from "./hybridLogic.js";
 import { connectPlaywright, createDeterministicExecutor } from "./playwrightExecutor.js";
 import {
@@ -299,6 +300,10 @@ export async function runAgent({
   let stagehand = null;
   let history = [];
   const extracted = [];
+  // Shared workflow state: extracted/selected values, current URL/tab,
+  // completed/pending actions, verification evidence. Later steps
+  // reference {{state.key}} instead of guessing earlier results.
+  const wfState = createWorkflowState();
   try {
     if (keys.length) {
     log("Connecting Stagehand (Gemini)…");
@@ -701,7 +706,28 @@ export async function runAgent({
     async function executeRouted(action, stepLabel) {
       if (control.stopped) throw new Error("Stopped by user.");
       const state = await pageState(page);
+      wfState.currentUrl = state.url;
       const origin = originOf(state.url);
+      if (action.type === "new_tab" || action.type === "switch_tab") {
+        pages = await browser.context.pages();
+        if (action.type === "new_tab") {
+          page = await browser.context.newPage();
+          pages = await browser.context.pages();
+          if (action.url) await page.goto(action.url).catch((e) => { throw new Error(`New tab navigation failed: ${e.message}`); });
+          await sleep(1200);
+        } else {
+          const idx = Math.max(0, Math.min(pages.length - 1, Math.floor(action.amount) || 0));
+          page = pages[idx];
+        }
+        try { await browser.context.setActivePage(page); } catch {}
+        wfState.currentTab = pages.indexOf(page);
+        executor = createDeterministicExecutor({ page, pwPage: pw?.context?.pages()?.[wfState.currentTab] || pw?.page, log });
+        usage.tier0();
+        const st = await pageState(page); wfState.currentUrl = st.url;
+        log(`${stepLabel} [Tier0 free] ✓ ${action.type} (tab ${wfState.currentTab}: ${st.url})`);
+        recorded.push(action);
+        return { ok: true, data: st.url };
+      }
       if (action.type === "vpn_connect" ||
           (action.type === "navigate" && /^chrome-extension:\/\//i.test(action.url || ""))) {
         // Deterministic routine; planner extension IDs are never used.
@@ -770,6 +796,7 @@ export async function runAgent({
         const data = typeof result?.data === "string" ? result.data
           : JSON.stringify(result?.data ?? result, null, 2);
         extracted.push(data);
+        if (action.saveAs) { wfState.extracted[action.saveAs] = data; wfState.selected[action.saveAs] = data; }
         log(`  Extracted: ${String(data).slice(0, 300)}`);
         recorded.push(action);
         return { ok: true, data };
@@ -781,11 +808,13 @@ export async function runAgent({
           apiKey: c.apiKey, model: c.model,
           prompt: `Task: ${instruction}\nPage: ${st.url}\nText:\n${st.text}\n` +
             (extracted.length ? `Data extracted so far:\n${extracted.slice(-3).join("\n").slice(0, 2000)}\n` : "") +
+            `Workflow state: ${JSON.stringify({ extracted: wfState.extracted, selected: wfState.selected, currentUrl: wfState.currentUrl }).slice(0, 1500)}\n` +
             `Question: ${action.question}\n` +
             (action.expect ? `Answer exactly "${action.expect}" if that is correct, otherwise give the correct short answer.\n` : "") +
             `Reply ONLY JSON {"answer":"...","output":"..."}`,
         }));
         extracted.push(reply);
+        if (action.saveAs) wfState.extracted[action.saveAs] = reply;
         log(`  Decision: ${String(reply).slice(0, 300)}`);
         recorded.push(action);
         return { ok: true, data: reply };
@@ -809,28 +838,77 @@ export async function runAgent({
     // steps attached so the caller can resume, not restart.
     async function runActions(actions, label) {
       const list = (actions || []).map(normalizeAction).filter(Boolean);
+      wfState.pending = list.map((a, idx) => describeAction(a, idx + 1));
       const completed = [];
+      const records = []; // verification evidence per action
       const gateRetries = {};
       let steps = 0;
       let i = 0;
       while (i < list.length) {
-        const action = list[i];
+        let action = resolveStateReferences([list[i]], wfState)[0];
         if (maxSteps !== 0 && steps >= maxSteps) break;
         steps += 1;
         const stepLabel = `${label} ${i + 1}:`;
         if (action.type === "done") {
-          return { done: true, steps, completed, output: action.output, summary: action.summary };
+          // Done is a claim, not proof: final status derives from
+          // verification records of all preceding required actions.
+          const status = finalStatus(records, { reachedDone: true });
+          return { done: status === "SUCCESS", status, steps, completed, records,
+            output: action.output, summary: action.summary };
         }
-        let result;
-        try {
-          result = await withRpcRetry(stepLabel, () => executeRouted(action, stepLabel));
-        } catch (e) {
-          e.completedSteps = completed;
-          e.failedStepLabel = describeAction(action, i + 1);
-          e.partialExecution = completed.length > 0;
-          throw e;
+        const verify = verifyFor(action);
+        let result = null, verdict = null, lastError = null;
+        // Verification gate with limited recovery: re-check after a
+        // wait, then retry (escalating via executeRouted's Tier1
+        // repair for click/type) max 2 retries. Never success
+        // without verification evidence.
+        for (let attempt = 0; attempt <= 2; attempt++) {
+          const before = await executor.probe(verify, action).catch(() => ({}));
+          try {
+            result = await withRpcRetry(stepLabel, () => executeRouted(action, stepLabel));
+            lastError = null;
+          } catch (e) {
+            lastError = e;
+            if (control.stopped || isVpnConnectFailure(e) || /quota khatam|high demand/.test(e.message || "")) {
+              e.completedSteps = completed; e.failedStepLabel = describeAction(action, i + 1);
+              e.partialExecution = completed.length > 0; e.records = records;
+              throw e;
+            }
+            log(`${stepLabel} [Verify] attempt ${attempt + 1} execution failed: ${e.message}`);
+          }
+          await sleep(700);
+          const probe = await executor.probe(verify, action).catch(() => ({}));
+          if (result?.data != null) probe.data = result.data;
+          if (action.type === "vpn_connect") probe.vpnConnected = !lastError;
+          wfState.currentUrl = probe.url || wfState.currentUrl;
+          verdict = lastError
+            ? { passed: false, evidence: `execution error: ${lastError.message}` }
+            : evaluateVerification(verify, probe, before);
+          log(`${stepLabel} [Verify ${verdict.passed ? "✓ PASS" : "✗ FAIL"}] ${action.type}: ${verdict.evidence}`);
+          if (verdict.passed) break;
+          // Inspect page state before recovery (deterministic, no AI).
+          const st = await pageState(page);
+          log(`${stepLabel} [Verify] page state: url=${st.url} title="${st.title}" text="${st.text.slice(0, 160)}"`);
+          if (attempt < 2) {
+            log(`${stepLabel} [Verify] recovery retry ${attempt + 1}/2 (escalating execution tier where applicable)…`);
+            await sleep(1200);
+          }
+        }
+        const record = { step: i + 1, type: action.type, critical: action.critical,
+          verified: !!verdict?.passed, evidence: verdict?.evidence || "" };
+        records.push(record);
+        wfState.verifications.push(record);
+        if (!verdict?.passed) {
+          const status = finalStatus(records, { reachedDone: false });
+          const summary = `Verification failed at step ${i + 1} (${action.type}): ${verdict?.evidence}. ` +
+            `Task NOT completed — status ${status}. Later actions were not executed.`;
+          log(`⛔ ${summary}`);
+          return { done: false, status, verificationFailed: true, steps, completed, records,
+            output: "", summary };
         }
         completed.push(describeAction(action, i + 1));
+        wfState.completed = [...completed];
+        wfState.pending = list.slice(i + 1).map((a, idx) => describeAction(a, i + 2 + idx));
 
         if (action.type === "decision") {
           const gate = evaluateGate(action, result?.data);
@@ -847,7 +925,7 @@ export async function runAgent({
               (outcome.exhausted ? ` (retries exhausted: ${action.maxRetries})` : "") +
               `. Plan stopped — later actions were NOT executed.`;
             log(`⛔ ${summary}`);
-            return { done: false, gateStopped: true, steps, completed, output: "", summary };
+            return { done: false, status: "FAILED", gateStopped: true, steps, completed, records, output: "", summary };
           }
           if (outcome.action === "goto") {
             gateRetries[i] = (gateRetries[i] || 0) + 1;
@@ -858,7 +936,9 @@ export async function runAgent({
         }
         i += 1;
       }
-      return { done: false, steps, completed, output: "", summary: "" };
+      const status = finalStatus(records, { reachedDone: false });
+      return { done: false, status, steps, completed, records, output: "",
+        summary: status === "SUCCESS" ? "" : `Plan ended without verified completion (status ${status}).` };
     }
 
     // Replay mode: recorded workflow, zero AI unless a step breaks.
@@ -866,8 +946,10 @@ export async function runAgent({
       log(`▶ Replaying workflow "${workflow.name}" (${workflow.actions.length} actions, variables: ${JSON.stringify(variables)}) — Tier0, zero AI calls unless repair needed.`);
       const r = await runActions(sanitizePlan(substituteVariables(workflow.actions, variables), workflow.instruction || instruction), "Replay");
       log(usage.summary());
+      log(`Verification report:\n${verificationReport(r.records)}`);
       return {
-        status: r.gateStopped ? "gate_stopped" : "done", steps: r.steps, usage: usage.usage,
+        status: r.gateStopped ? "gate_stopped" : (r.status || "FAILED"), steps: r.steps, usage: usage.usage,
+        state: wfState, verifications: r.records,
         output: [r.output, ...extracted].filter(Boolean).join("\n"),
         summary: r.summary || `Workflow replayed: ${workflow.name}`,
       };
@@ -890,18 +972,27 @@ export async function runAgent({
           if (r.gateStopped) {
             // Gate said stop: task is intentionally NOT continued, no
             // step-loop fallback, no workflow recorded as success.
+            log(`Verification report:\n${verificationReport(r.records)}`);
             return {
               status: "gate_stopped", steps: r.steps, usage: usage.usage,
+              state: wfState, verifications: r.records,
               output: extracted.join("\n"), summary: r.summary,
             };
           }
-          const wf = recorded.length ? makeWorkflow({ instruction, actions: recorded }) : null;
+          log(`Verification report:\n${verificationReport(r.records)}`);
+          const status = r.status || finalStatus(r.records, { reachedDone: r.done });
+          // Record a reusable workflow ONLY on verified SUCCESS.
+          const wf = status === "SUCCESS" && recorded.length
+            ? makeWorkflow({ instruction, actions: recorded }) : null;
           if (wf) log(`💾 Workflow recorded globally: "${wf.name}" (${wf.actions.length} actions) — replay zero-AI on any profile.`);
+          else log(`Workflow NOT recorded — status ${status} (only verified SUCCESS is recorded).`);
           return {
-            status: "done", steps: r.steps, usage: usage.usage,
-            workflow: wf,
+            status, steps: r.steps, usage: usage.usage,
+            workflow: wf, state: wfState, verifications: r.records,
             output: [r.output, ...extracted].filter(Boolean).join("\n"),
-            summary: r.summary || "Plan executed.",
+            summary: status === "SUCCESS"
+              ? (r.summary || "Completed — all required actions verified.")
+              : (r.summary || `Task ${status}: required outcome was not verified.`),
           };
         }
         log("Planner-once reply not a valid plan — falling back to step-by-step loop.");
@@ -942,8 +1033,19 @@ export async function runAgent({
 
       if (plan.action === "done") {
         const output = [plan.output, ...extracted].filter(Boolean).join("\n");
-        log(`Done. ${plan.summary || ""}`);
-        log(usage.summary()); return { status: "done", output, summary: plan.summary, steps: step, usage: usage.usage };
+        // A planner "done" is a claim, not proof. If the task was to
+        // post/submit/create and the page still shows an empty
+        // composer with a disabled submit, it is NOT done.
+        const probe = await executor.probe({}, {}).catch(() => ({}));
+        const wantsSubmit = /post|submit|publish|create|share|send/i.test(instruction);
+        if (wantsSubmit && probe.submitDisabled && !String(probe.inputValue || "").trim()) {
+          const summary = "Planner claimed done but verification failed: composer is empty and submit button is disabled — requested operation was NOT completed.";
+          log(`⛔ ${summary}`);
+          log(usage.summary());
+          return { status: "PARTIAL", output, summary, steps: step, usage: usage.usage, state: wfState };
+        }
+        log(`Done (verified final state: ${probe.url || "?"}). ${plan.summary || ""}`);
+        log(usage.summary()); return { status: "SUCCESS", output, summary: plan.summary, steps: step, usage: usage.usage, state: wfState };
       }
 
       if (plan.action === "need_user") {
@@ -1034,6 +1136,7 @@ export async function runAgent({
             ? result.data
             : JSON.stringify(result?.data ?? result, null, 2);
         extracted.push(data);
+        if (action.saveAs) { wfState.extracted[action.saveAs] = data; wfState.selected[action.saveAs] = data; }
         log(`  Extracted: ${String(data).slice(0, 300)}`);
         history.push(`Extracted (${plan.instruction}): ${String(data).slice(0, 500)}`);
         continue;

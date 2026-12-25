@@ -317,6 +317,7 @@ async function executeRun(profileDir, { workflow = null, variables = {} } = {}) 
       source, instruction, status: result.status,
       summary: result.summary || "", output: result.output || "",
       steps: result.steps, usage: result.usage || null,
+      verifications: result.verifications || [], state: result.state || null,
     }, ...(s2.runHistory || [])].slice(0, 50);
     saveSettings(s2);
     sendToRenderer("agent-done", { profileDir, ...result });

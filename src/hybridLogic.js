@@ -9,10 +9,10 @@
 
 export const ACTION_TYPES = [
   "navigate", "scroll", "click", "type", "wait", "read", "screenshot",
-  "act", "extract", "decision", "need_user", "done", "vpn_connect",
+  "act", "extract", "decision", "need_user", "done", "vpn_connect", "new_tab", "switch_tab",
 ];
 // Actions Playwright/deterministic executor can do with no AI call.
-export const TIER0_TYPES = ["navigate", "scroll", "click", "type", "wait", "read", "screenshot", "vpn_connect"];
+export const TIER0_TYPES = ["navigate", "scroll", "click", "type", "wait", "read", "screenshot", "vpn_connect", "new_tab", "switch_tab"];
 
 // Decision gates: a decision action is NOT just a question whose
 // answer gets logged — it controls the plan. Schema:
@@ -82,9 +82,128 @@ export function normalizeAction(raw = {}) {
     onFailAction: onFail.action,
     onFailStep: failStep,
     failMessage: s(raw.failMessage ?? raw.fail_message),
+    saveAs: s(raw.saveAs ?? raw.save_as ?? raw.key),
+    critical: raw.critical !== false,
+    verify: normalizeVerify(raw.verify),
     maxRetries: Math.min(5, Math.max(0,
       retriesRaw == null || !Number.isFinite(Number(retriesRaw)) ? 2 : Math.floor(Number(retriesRaw)))),
   };
+}
+
+
+// ---- Verification gates (execution != completion) ----
+// An action returning without throwing is NOT success. Every action
+// carries a completion condition (`verify`), auto-derived when the
+// planner omits it, checked deterministically against a DOM probe.
+export function normalizeVerify(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const s = (v) => (typeof v === "string" ? v : v == null ? "" : String(v));
+  const v = {
+    kind: s(raw.kind || raw.type).toLowerCase(),
+    urlIncludes: s(raw.urlIncludes ?? raw.url_contains ?? raw.url),
+    textIncludes: s(raw.textIncludes ?? raw.text_contains ?? raw.text),
+    selector: s(raw.selector),
+    selectorTextIncludes: s(raw.selectorTextIncludes ?? raw.selector_text),
+    valueEquals: raw.valueEquals ?? raw.value_equals ?? raw.value,
+    minCount: Number(raw.minCount ?? raw.min_count) || 0,
+    enabled: raw.enabled == null ? null : !!raw.enabled,
+    nonEmpty: !!raw.nonEmpty,
+  };
+  if (v.valueEquals != null) v.valueEquals = String(v.valueEquals);
+  return Object.values(v).some((x) => x !== "" && x !== 0 && x !== null && x !== false) ? v : null;
+}
+/** Default completion condition per action type. */
+export function defaultVerify(action) {
+  const a = action || {};
+  switch (a.type) {
+    case "navigate": case "new_tab": {
+      let host = ""; try { host = new URL(a.url).hostname; } catch {}
+      return host ? { kind: "url", urlIncludes: host } : { kind: "page_loaded" };
+    }
+    case "type": return { kind: "input_value", selector: a.selector || "", valueEquals: a.value ?? "" };
+    case "scroll": return { kind: "scroll_changed" };
+    case "click": case "act":
+      // Clicks need a specified effect; without one we can only prove
+      // the page is alive — planner prompt requires verify for
+      // important clicks/submissions, and done-gate checks final state.
+      return a.verify || { kind: "page_alive" };
+    case "extract": case "read": return { kind: "non_empty", nonEmpty: true };
+    case "decision": return { kind: "non_empty", nonEmpty: true };
+    case "vpn_connect": return { kind: "vpn_connected" };
+    case "wait": case "screenshot": case "need_user": case "switch_tab":
+      return { kind: "page_alive" };
+    default: return { kind: "page_alive" };
+  }
+}
+export function verifyFor(action) {
+  return normalizeVerify(action?.verify) || defaultVerify(action);
+}
+/**
+ * Evaluate a verification against a DOM probe snapshot.
+ * probe: {url,title,text,scrollY,selectorExists,selectorVisible,
+ * selectorText,inputValue,count,submitDisabled,data}
+ * before: probe taken before execution (scroll comparison).
+ * Returns {passed, evidence}.
+ */
+export function evaluateVerification(verify, probe = {}, before = {}) {
+  const v = verify || { kind: "page_alive" };
+  const text = String(probe.text || "");
+  const checks = [];
+  const add = (ok, label) => checks.push({ ok: !!ok, label });
+  if (v.urlIncludes) add(String(probe.url || "").includes(v.urlIncludes), `url contains "${v.urlIncludes}" (actual: ${probe.url || "?"})`);
+  if (v.textIncludes) add(text.toLowerCase().includes(v.textIncludes.toLowerCase()), `page text contains "${v.textIncludes}"`);
+  if (v.selector) add(probe.selectorExists && probe.selectorVisible !== false, `selector ${v.selector} exists+visible`);
+  if (v.selectorTextIncludes) add(String(probe.selectorText || "").toLowerCase().includes(v.selectorTextIncludes.toLowerCase()), `selected item displayed: "${v.selectorTextIncludes}" (actual: "${String(probe.selectorText || "").slice(0, 80)}")`);
+  if (v.valueEquals != null && v.valueEquals !== "") add(String(probe.inputValue ?? "") === String(v.valueEquals), `input value equals expected (actual: "${String(probe.inputValue ?? "").slice(0, 60)}")`);
+  if (v.minCount) add((probe.count || 0) >= v.minCount, `results count >= ${v.minCount} (actual: ${probe.count || 0})`);
+  if (v.enabled != null) add((!probe.submitDisabled) === v.enabled, `submit/control enabled=${v.enabled} (actual disabled=${!!probe.submitDisabled})`);
+  if (v.nonEmpty || v.kind === "non_empty") add(String(probe.data ?? text).trim().length > 0 && !/^(null|undefined|\{\}|\[\])$/i.test(String(probe.data ?? "").trim()), "extracted/read data non-empty");
+  if (v.kind === "scroll_changed") add((probe.scrollY || 0) !== (before.scrollY || 0) || text.slice(0, 200) !== String(before.text || "").slice(0, 200), `scroll position/content changed (${before.scrollY || 0} -> ${probe.scrollY || 0})`);
+  if (v.kind === "page_alive" || v.kind === "page_loaded") add(!!probe.url && !/^chrome-error:/i.test(probe.url), `page loaded (${probe.url || "?"})`);
+  if (v.kind === "vpn_connected") add(probe.vpnConnected === true, "VPN connected state verified");
+  if (!checks.length) add(!!probe.url, "page present");
+  return { passed: checks.every((c) => c.ok), evidence: checks.map((c) => `${c.ok ? "✓" : "✗"} ${c.label}`).join("; ") };
+}
+// ---- Shared workflow state ----
+export function createWorkflowState() {
+  return { extracted: {}, selected: {}, currentUrl: "", currentTab: 0,
+    completed: [], pending: [], verifications: [] };
+}
+/** Resolve {{state.xxx}} / {{extracted.xxx}} from workflow state. */
+export function resolveStateReferences(actions, state) {
+  const lookup = (path) => {
+    const parts = path.split(".");
+    let cur = parts[0] === "state" ? { ...state, ...state.extracted } :
+      parts[0] === "extracted" ? state.extracted : state;
+    for (const part of parts.slice(1)) cur = cur?.[part];
+    return cur;
+  };
+  const sub = (v) => typeof v === "string"
+    ? v.replace(/\{\{(state|extracted)\.([\w.]+)\}\}/g, (m, root, rest) => {
+        const val = lookup(`${root}.${rest}`);
+        return val == null ? m : String(val);
+      }) : v;
+  return (actions || []).map((a) => Object.fromEntries(
+    Object.entries(a).map(([k, v]) => [k, k === "verify" && v && typeof v === "object"
+      ? Object.fromEntries(Object.entries(v).map(([vk, vv]) => [vk, sub(vv)])) : sub(v)])));
+}
+/**
+ * Final status from verification records — never from "no error".
+ * records: [{step,type,verified,critical,gateStopped}]
+ */
+export function finalStatus(records = [], { gateStopped = false, reachedDone = false } = {}) {
+  if (gateStopped) return "FAILED";
+  const required = records.filter((r) => r.critical !== false && r.type !== "done");
+  const failed = required.filter((r) => !r.verified);
+  if (reachedDone && required.length && !failed.length) return "SUCCESS";
+  if (!failed.length && reachedDone) return "SUCCESS";
+  const passed = required.filter((r) => r.verified).length;
+  if (passed > 0 && (failed.length || !reachedDone)) return "PARTIAL";
+  return "FAILED";
+}
+export function verificationReport(records = []) {
+  return (records || []).map((r) =>
+    `Step ${r.step} ${r.type}: ${r.verified ? "VERIFIED" : "NOT VERIFIED"} — ${r.evidence || ""}`).join("\n");
 }
 
 const normText = (v) => String(v ?? "").toLowerCase().replace(/\s+/g, " ").trim()
@@ -222,7 +341,9 @@ export function buildPlanPrompt({ instruction, profile, fields, page }) {
     '{"type":"extract","instruction":"data to read"}',
     '{"type":"decision","question":"yes/no question","expect":"yes","onFail":{"action":"stop"},"failMessage":"why stopping"} — a GATE, see below',
     '{"type":"need_user","message":"CAPTCHA/OTP/2FA/password the user must do"}',
+    '{"type":"new_tab","url":"https://..."} — open a NEW tab and switch to it; {"type":"switch_tab","amount":0} — switch to tab index',
     '{"type":"done","output":"result if asked, else empty","summary":"what was accomplished"}',
+    "VERIFICATION (critical): execution is NOT completion. Every important action MUST carry a \"verify\" completion condition checked deterministically in the DOM. Examples: navigate -> {\"verify\":{\"urlIncludes\":\"wikipedia.org\"}}; search -> {\"verify\":{\"selector\":\".searchresults, .mw-search-results\",\"minCount\":1}} or textIncludes; type -> {\"verify\":{\"valueEquals\":\"exact text typed\"}}; selection/check-in -> {\"verify\":{\"textIncludes\":\"selected item name\"}}; submission/post -> {\"verify\":{\"textIncludes\":\"success text or posted content\",\"enabled\":true}} — an empty composer with a disabled submit button is FAILURE, never done. extract -> add \"saveAs\":\"key\" so later actions can reference {{state.key}} instead of guessing. If verification fails the router retries/escalates and the final status is PARTIAL/FAILED — never claim done unless the final state proves it.",
     "CONDITIONAL GATES (critical): whenever the task contains a condition — \"if X then do not proceed / stop / only continue if / verify before / retry until\" — you MUST emit a decision GATE at that point, never a plain decision. The router enforces it deterministically: if the answer does not match \"expect\", the plan stops or retries and later actions do NOT run.",
     'Gate fields: "expect" = the exact answer that allows proceeding (prefer "yes"/"no" and phrase the question so the proceeding answer is clear); "onFail" = {"action":"stop"} OR {"action":"retry_from_step","step":N,"maxRetries":2} where N is the 1-based number of the earlier action to retry from (actions are numbered from 1 in plan order); "failMessage" = clear reason. Example — task says connect VPN, verify location is not Pakistan, if still Pakistan retry VPN and do not open Facebook: ... {"type":"extract","instruction":"detected city, region, country"}, {"type":"decision","question":"Is the detected country different from Pakistan (VPN connected)?","expect":"yes","onFail":{"action":"retry_from_step","step":1,"maxRetries":2},"failMessage":"VPN not connected (still Pakistan) — not proceeding"}, then the Facebook actions AFTER the gate.',
     "VPN/PIA (critical): if the task mentions connecting a VPN / PIA extension, emit {\"type\":\"vpn_connect\",\"location\":\"region/city if named, else empty\"} as the FIRST action. The router opens the REAL installed extension (detected from the profile), clicks connect and verifies — deterministically, no AI. NEVER navigate to a chrome-extension:// URL and NEVER invent an extension ID; you cannot know it. Do not add a separate act to click the connect button; vpn_connect does it. Then verify location (navigate mylocation.org, extract, decision GATE) as the task requires.",
@@ -341,7 +462,8 @@ export function substituteVariables(actions, variables = {}) {
   const sub = (v) => typeof v === "string"
     ? v.replace(/\{\{(\w+)\}\}/g, (m, k) => variables[k] ?? m) : v;
   return (actions || []).map((a) => Object.fromEntries(
-    Object.entries(a).map(([k, v]) => [k, sub(v)])));
+    Object.entries(a).map(([k, v]) => [k, k === "verify" && v && typeof v === "object"
+      ? Object.fromEntries(Object.entries(v).map(([vk, vv]) => [vk, sub(vv)])) : sub(v)])));
 }
 export function workflowVariables(actions) {
   const vars = new Set();

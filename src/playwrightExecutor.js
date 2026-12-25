@@ -86,6 +86,41 @@ export function createDeterministicExecutor({ page, pwPage = null, log = () => {
     } catch { return { ok: false }; }
   }
 
+
+  // Deterministic DOM probe for verification gates — no AI call.
+  async function probe(verify = {}, action = {}) {
+    try {
+      const snap = await evalInPage(`({verify, action}) => {
+        const text = (document.body?.innerText || "").replace(/\s+/g, " ").slice(0, 6000);
+        let selectorExists = false, selectorVisible = false, selectorText = "", count = 0;
+        if (verify.selector) {
+          const els = [...document.querySelectorAll(verify.selector)];
+          count = els.length;
+          const el = els[0];
+          if (el) { selectorExists = true; const r = el.getBoundingClientRect();
+            selectorVisible = r.width > 0 && r.height > 0;
+            selectorText = (el.innerText || el.value || "").replace(/\s+/g, " ").trim().slice(0, 500); }
+        }
+        // Input value: explicit selector, else role/name field, else
+        // any visible textbox/contenteditable (composer regression:
+        // empty composer must be detectable).
+        let inputEl = verify.selector ? document.querySelector(verify.selector) : null;
+        if (!inputEl || !("value" in inputEl)) inputEl = findEl(action.selector, action.role, action.name);
+        if (!inputEl) inputEl = [...document.querySelectorAll("textarea, input:not([type=hidden]), [contenteditable=true]")]
+          .find((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }) || null;
+        const inputValue = inputEl ? (inputEl.value ?? inputEl.innerText ?? "") : "";
+        const submitBtn = [...document.querySelectorAll("button, [role=button], input[type=submit]")]
+          .find((e) => /post|submit|publish|send|share|save|create/i.test(
+            (e.getAttribute("aria-label") || "") + " " + (e.innerText || e.value || "")));
+        return { url: location.href, title: document.title, text,
+          scrollY: window.scrollY || document.documentElement.scrollTop || 0,
+          selectorExists, selectorVisible, selectorText, count,
+          inputValue: String(inputValue), submitDisabled: !!(submitBtn && (submitBtn.disabled || submitBtn.getAttribute("aria-disabled") === "true")) };
+      }`, { verify, action });
+      return snap || { url: "", text: "" };
+    } catch { return { url: "", text: "" }; }
+  }
+
   async function execute(action) {
     switch (action.type) {
       case "navigate": {
@@ -178,5 +213,5 @@ export function createDeterministicExecutor({ page, pwPage = null, log = () => {
         throw new Error(`Tier-0 cannot execute: ${action.type}`);
     }
   }
-  return { execute, validate };
+  return { execute, validate, probe };
 }

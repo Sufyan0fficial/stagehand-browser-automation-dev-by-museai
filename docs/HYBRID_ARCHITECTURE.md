@@ -62,3 +62,41 @@ step-by-step loop remains as fallback path.
 ### Boundaries preserved
 No approval prompts (assigned task = full approval), CAPTCHA/OTP pause,
 Chrome left open, scope isolation, no simulated-engagement features.
+
+## Reliability: verification gates + honest status (2026-12-25)
+
+### Root cause of false success
+Execution was treated as completion: `executeRouted` returned ok
+whenever nothing threw (Stagehand act only checked `success !== false`;
+type never read the field back; click never checked its effect;
+extract accepted empty data). `runActions` returned the planner's
+`done` summary unconditionally, the planner path always returned
+status `done` and recorded a workflow, and the step-loop trusted a
+planner `done`. Hence an empty composer with a disabled submit could
+report "Completed all requested tasks."
+
+### Fix
+- Every action carries a completion condition (`verify`), auto-derived
+  per type when absent (navigate→URL host, type→input value equals,
+  scroll→position/content changed, extract/read→non-empty,
+  click/act→planner-specified effect). Planner prompt requires verify
+  for search/selection/submission (results present, selected item
+  displayed, success text + enabled submit).
+- Router probes the DOM deterministically (Playwright/DOM, no AI)
+  before/after each action and evaluates the gate. Failure: log page
+  state (URL/title/text), recovery retry max 2 (Tier1 escalation for
+  click/type), then stop — later actions do not run.
+- Shared workflow state: extracted/selected values (`saveAs`),
+  current URL/tab, completed/pending actions, verification records.
+  Later actions reference `{{state.key}}`; decision context includes
+  state. Saved in run history with per-action verification evidence.
+- Final status from verification records only: SUCCESS (all required
+  verified + done), PARTIAL (some verified, rest incomplete),
+  FAILED (critical failure / gate stop). Workflows recorded ONLY on
+  SUCCESS. Step-loop `done` is checked against final page state
+  (empty composer + disabled submit on a post/submit task = PARTIAL).
+- `new_tab`/`switch_tab` Tier-0 actions for multi-tab tasks.
+- Tests: verification evaluation, empty-composer regression (never
+  SUCCESS), state references, Wikipedia/MDN dynamic-plan simulation
+  with mocked DOM probes. No headless browser agent-side, so the live
+  Wikipedia/MDN run is on the user's machine (task text in report).

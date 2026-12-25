@@ -205,3 +205,107 @@ test("withTimeout rejects stuck actions instead of hanging", async () => {
     /timed out after 0s|timed out/);
   assert.equal(await withTimeout(async () => 42, 1000), 42);
 });
+
+// ---- Verification gates / workflow state / honest status ----
+import { verifyFor, evaluateVerification, createWorkflowState,
+  resolveStateReferences, finalStatus, verificationReport } from "../src/hybridLogic.js";
+
+test("default verification per action type", () => {
+  assert.equal(verifyFor({ type: "navigate", url: "https://en.wikipedia.org/wiki/Playwright" }).urlIncludes, "en.wikipedia.org");
+  assert.equal(verifyFor({ type: "type", value: "Playwright" }).valueEquals, "Playwright");
+  assert.equal(verifyFor({ type: "scroll" }).kind, "scroll_changed");
+  assert.equal(verifyFor({ type: "extract" }).kind, "non_empty");
+});
+
+test("verification evaluation: url/text/value/count/scroll/extract", () => {
+  assert.ok(evaluateVerification({ urlIncludes: "wikipedia.org" }, { url: "https://en.wikipedia.org/wiki/Playwright" }).passed);
+  assert.ok(!evaluateVerification({ urlIncludes: "wikipedia.org" }, { url: "https://example.com" }).passed);
+  assert.ok(evaluateVerification({ valueEquals: "Playwright" }, { inputValue: "Playwright" }).passed);
+  assert.ok(!evaluateVerification({ valueEquals: "Playwright" }, { inputValue: "" }).passed);
+  assert.ok(evaluateVerification({ selector: ".results", minCount: 1 },
+    { selectorExists: true, selectorVisible: true, count: 5 }).passed);
+  assert.ok(evaluateVerification({ kind: "scroll_changed" }, { scrollY: 900, text: "b" }, { scrollY: 0, text: "a" }).passed);
+  assert.ok(!evaluateVerification({ kind: "scroll_changed" }, { scrollY: 0, text: "a" }, { scrollY: 0, text: "a" }).passed);
+  assert.ok(!evaluateVerification({ kind: "non_empty", nonEmpty: true }, { data: "" }).passed);
+  assert.ok(evaluateVerification({ kind: "non_empty", nonEmpty: true }, { data: "Playwright is a framework" }).passed);
+});
+
+test("REGRESSION empty composer + disabled submit is never SUCCESS", () => {
+  const verify = { textIncludes: "Selected Business", enabled: true };
+  const probe = { url: "https://example.com/composer", text: "Create post",
+    inputValue: "", submitDisabled: true, data: "" };
+  const verdict = evaluateVerification(verify, probe);
+  assert.equal(verdict.passed, false);
+  const records = [
+    { step: 1, type: "navigate", verified: true, evidence: "url ok" },
+    { step: 2, type: "act", verified: false, evidence: verdict.evidence },
+  ];
+  assert.notEqual(finalStatus(records, { reachedDone: true }), "SUCCESS");
+  assert.equal(finalStatus(records, { reachedDone: true }), "PARTIAL");
+  assert.equal(finalStatus([{ step: 1, type: "act", verified: false }], { reachedDone: true }), "FAILED");
+  assert.match(verificationReport(records), /NOT VERIFIED/);
+});
+
+test("final status SUCCESS only when all required verified + done", () => {
+  const ok = [{ step: 1, type: "navigate", verified: true }, { step: 2, type: "extract", verified: true }];
+  assert.equal(finalStatus(ok, { reachedDone: true }), "SUCCESS");
+  assert.equal(finalStatus(ok, { reachedDone: false }), "PARTIAL");
+  assert.equal(finalStatus(ok, { gateStopped: true, reachedDone: true }), "FAILED");
+});
+
+test("workflow state references resolve extracted values", () => {
+  const state = createWorkflowState();
+  state.extracted.business = "Pizza Place";
+  state.currentUrl = "https://example.com";
+  const [a] = resolveStateReferences(
+    [{ type: "type", value: "Visit {{state.business}} today",
+       verify: { textIncludes: "{{extracted.business}}" } }], state);
+  assert.equal(a.value, "Visit Pizza Place today");
+  assert.equal(a.verify.textIncludes, "Pizza Place");
+});
+
+test("Wikipedia/MDN dynamic plan simulation with mocked DOM probes", () => {
+  // Simulated router: each action verified against a mocked probe,
+  // state carried forward — no hardcoded site workflow in src/.
+  const plan = [
+    { type: "new_tab", url: "https://en.wikipedia.org" },
+    { type: "type", role: "textbox", name: "Search", value: "Playwright", saveAs: "query" },
+    { type: "click", role: "button", name: "Search",
+      verify: { selector: ".mw-search-results, .searchresults", minCount: 1 } },
+    { type: "act", instruction: "Open the Playwright article",
+      verify: { urlIncludes: "wikipedia.org/wiki/" } },
+    { type: "extract", instruction: "article title and intro", saveAs: "wiki" },
+    { type: "scroll", direction: "down", amount: 800 },
+    { type: "new_tab", url: "https://developer.mozilla.org" },
+    { type: "act", instruction: "Find DOM documentation",
+      verify: { urlIncludes: "developer.mozilla.org" } },
+    { type: "extract", instruction: "page title", saveAs: "mdn" },
+    { type: "done", output: "{{state.wiki}} | {{state.mdn}}" },
+  ].map(normalizeAction);
+  const probes = [
+    { url: "https://en.wikipedia.org/wiki/Main_Page", text: "Wikipedia" },
+    { url: "https://en.wikipedia.org", inputValue: "Playwright" },
+    { url: "https://en.wikipedia.org/w/index.php?search=Playwright",
+      selectorExists: true, selectorVisible: true, count: 20, text: "results" },
+    { url: "https://en.wikipedia.org/wiki/Playwright_(software)", text: "Playwright" },
+    { url: "https://en.wikipedia.org/wiki/Playwright_(software)", data: "Playwright — browser automation framework" },
+    { url: "https://en.wikipedia.org/wiki/Playwright_(software)", scrollY: 800, text: "later section" },
+    { url: "https://developer.mozilla.org/en-US/", text: "MDN" },
+    { url: "https://developer.mozilla.org/en-US/docs/Web/API/Document_Object_Model", text: "DOM" },
+    { url: "https://developer.mozilla.org/en-US/docs/Web/API/Document_Object_Model", data: "Document Object Model (DOM)" },
+  ];
+  const state = createWorkflowState();
+  const records = [];
+  plan.slice(0, -1).forEach((action, idx) => {
+    const before = idx === 5 ? { scrollY: 0, text: "intro" } : {};
+    const verdict = evaluateVerification(verifyFor(action), probes[idx], before);
+    records.push({ step: idx + 1, type: action.type, verified: verdict.passed, evidence: verdict.evidence });
+    if (action.saveAs && probes[idx].data) state.extracted[action.saveAs] = probes[idx].data;
+    if (action.saveAs === "query") state.extracted.query = action.value;
+  });
+  assert.ok(records.every((r) => r.verified), verificationReport(records));
+  assert.equal(finalStatus(records, { reachedDone: true }), "SUCCESS");
+  const [done] = resolveStateReferences([plan.at(-1)], state);
+  assert.match(done.output, /Playwright — browser automation/);
+  assert.match(done.output, /Document Object Model/);
+});
