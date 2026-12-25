@@ -96,8 +96,31 @@ export function createDeterministicExecutor({ page, pwPage = null, log = () => {
         if (!/^(https?|chrome-extension|chrome):\/\//i.test(action.url))
           throw new Error(`Invalid URL: ${action.url}`);
         const target = pwPage || page;
-        await target.goto(action.url).catch((e) => log(`Navigation note: ${e.message}`));
+        // Navigation errors FAIL the action. Previously goto errors
+        // were swallowed as a "note" and marked ✓ — a hallucinated
+        // extension URL (ERR_BLOCKED_BY_CLIENT) looked successful
+        // and the next click silently did nothing (2026-12-25).
+        let navError = null;
+        await target.goto(action.url).catch((e) => { navError = e; });
         await sleep(1200);
+        const probe = await target.evaluate(() => ({
+          url: location.href,
+          text: (document.body?.innerText || "").slice(0, 300),
+        })).catch(() => null);
+        const blocked =
+          (navError && /ERR_|net::/i.test(navError.message || "")) ||
+          /^chrome-error:/i.test(probe?.url || "") ||
+          /ERR_BLOCKED_BY_CLIENT|ERR_NAME_NOT_RESOLVED|is blocked/i.test(probe?.text || "");
+        if (blocked)
+          throw new Error(
+            `Navigation failed: ${action.url}` +
+            (navError ? ` (${String(navError.message).split("\n")[0]})` : "") +
+            ` — page did not load (landed on ${probe?.url || "?"}).`);
+        if (navError) log(`Navigation note: ${navError.message}`);
+        // Extension pages: landed URL must be the requested extension.
+        if (/^chrome-extension:\/\//i.test(action.url) && probe?.url &&
+            !probe.url.toLowerCase().startsWith(action.url.toLowerCase().split("/").slice(0, 3).join("/")))
+          throw new Error(`Navigation failed: requested ${action.url} but landed on ${probe.url}`);
         return { ok: true };
       }
       case "scroll": {

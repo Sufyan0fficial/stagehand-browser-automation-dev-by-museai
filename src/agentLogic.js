@@ -79,6 +79,7 @@ export function buildPlannerPrompt({ instruction, profile, fields, history, page
       : "",
     "",
     "Choose exactly one action:",
+    '{"action":"vpn_connect","location":"region/city if named, else empty","reason":"..."} — connect PIA VPN deterministically (router detects the real installed extension, clicks connect, verifies). Use this FIRST whenever the task mentions VPN/PIA. NEVER goto a chrome-extension:// URL and NEVER invent an extension ID.',
     '{"action":"goto","url":"https://...","reason":"..."} — open a website',
     '{"action":"act","instruction":"click the Login button / type X into the email field","reason":"..."} — one concrete UI action on the current page',
     '{"action":"extract","instruction":"what data to read from this page","reason":"..."} — read data from the page',
@@ -110,7 +111,7 @@ export function parsePlannerResponse(text) {
     return null;
   }
   const action = String(obj.action || "").toLowerCase();
-  if (!["goto", "act", "extract", "need_user", "done"].includes(action)) {
+  if (!["goto", "act", "extract", "need_user", "done", "vpn_connect"].includes(action)) {
     return null;
   }
   return {
@@ -121,6 +122,7 @@ export function parsePlannerResponse(text) {
     output: typeof obj.output === "string" ? obj.output : "",
     summary: typeof obj.summary === "string" ? obj.summary : "",
     reason: typeof obj.reason === "string" ? obj.reason : "",
+    location: typeof obj.location === "string" ? obj.location : "",
   };
 }
 

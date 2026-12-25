@@ -9,10 +9,10 @@
 
 export const ACTION_TYPES = [
   "navigate", "scroll", "click", "type", "wait", "read", "screenshot",
-  "act", "extract", "decision", "need_user", "done",
+  "act", "extract", "decision", "need_user", "done", "vpn_connect",
 ];
 // Actions Playwright/deterministic executor can do with no AI call.
-export const TIER0_TYPES = ["navigate", "scroll", "click", "type", "wait", "read", "screenshot"];
+export const TIER0_TYPES = ["navigate", "scroll", "click", "type", "wait", "read", "screenshot", "vpn_connect"];
 
 // Decision gates: a decision action is NOT just a question whose
 // answer gets logged — it controls the plan. Schema:
@@ -74,6 +74,7 @@ export function normalizeAction(raw = {}) {
     output: s(raw.output),
     summary: s(raw.summary),
     message: s(raw.message),
+    location: s(raw.location || raw.region),
     // Gate fields (decision actions; harmless defaults elsewhere).
     expect: s(raw.expect ?? raw.expected),
     onPassAction: onPass.action,
@@ -224,7 +225,7 @@ export function buildPlanPrompt({ instruction, profile, fields, page }) {
     '{"type":"done","output":"result if asked, else empty","summary":"what was accomplished"}',
     "CONDITIONAL GATES (critical): whenever the task contains a condition — \"if X then do not proceed / stop / only continue if / verify before / retry until\" — you MUST emit a decision GATE at that point, never a plain decision. The router enforces it deterministically: if the answer does not match \"expect\", the plan stops or retries and later actions do NOT run.",
     'Gate fields: "expect" = the exact answer that allows proceeding (prefer "yes"/"no" and phrase the question so the proceeding answer is clear); "onFail" = {"action":"stop"} OR {"action":"retry_from_step","step":N,"maxRetries":2} where N is the 1-based number of the earlier action to retry from (actions are numbered from 1 in plan order); "failMessage" = clear reason. Example — task says connect VPN, verify location is not Pakistan, if still Pakistan retry VPN and do not open Facebook: ... {"type":"extract","instruction":"detected city, region, country"}, {"type":"decision","question":"Is the detected country different from Pakistan (VPN connected)?","expect":"yes","onFail":{"action":"retry_from_step","step":1,"maxRetries":2},"failMessage":"VPN not connected (still Pakistan) — not proceeding"}, then the Facebook actions AFTER the gate.',
-    "Extension pages: navigate may use a chrome-extension:// URL when the task names an extension popup.",
+    "VPN/PIA (critical): if the task mentions connecting a VPN / PIA extension, emit {\"type\":\"vpn_connect\",\"location\":\"region/city if named, else empty\"} as the FIRST action. The router opens the REAL installed extension (detected from the profile), clicks connect and verifies — deterministically, no AI. NEVER navigate to a chrome-extension:// URL and NEVER invent an extension ID; you cannot know it. Do not add a separate act to click the connect button; vpn_connect does it. Then verify location (navigate mylocation.org, extract, decision GATE) as the task requires.",
     "End with done. Never invent credentials/data not in the task.",
     "The user fully approved this assigned task; never ask approval.",
     "",
@@ -233,6 +234,36 @@ export function buildPlanPrompt({ instruction, profile, fields, page }) {
     `CURRENT PAGE: ${page?.url || "about:blank"} TITLE: ${page?.title || ""}`,
     `PAGE TEXT:\n${(page?.text || "").slice(0, 3000)}`,
   ].filter(Boolean).join("\n");
+}
+
+/**
+ * Never trust planner-invented extension IDs (2026-12-25: hallucinated
+ * chrome-extension://jplhfcld…/popup.html -> ERR_BLOCKED_BY_CLIENT,
+ * connect click on a blocked page did nothing). Any chrome-extension
+ * navigate in a VPN/PIA task becomes the deterministic vpn_connect
+ * action; a following "click connect button on the extension" act is
+ * dropped as duplicate. Applies to fresh plans AND recorded workflows.
+ */
+export function sanitizePlan(actions, instruction = "") {
+  const vpnTask = /\bvpn\b|\bpia\b|private internet access/i.test(
+    `${instruction} ${(actions || []).map((a) => a?.instruction || a?.url || "").join(" ")}`);
+  const out = [];
+  for (const raw of actions || []) {
+    const a = normalizeAction(raw);
+    if (!a) continue;
+    if (a.type === "navigate" && isExtensionUrl(a.url)) {
+      if (vpnTask && !out.some((x) => x.type === "vpn_connect"))
+        out.push(normalizeAction({ type: "vpn_connect" }));
+      continue; // invented extension URL is never navigated
+    }
+    if (a.type === "act" && vpnTask &&
+        /(connect|power)/i.test(a.instruction) &&
+        /(vpn|pia|extension)/i.test(a.instruction) &&
+        out.some((x) => x.type === "vpn_connect"))
+      continue; // vpn_connect already clicks connect + verifies
+    out.push(a);
+  }
+  return out;
 }
 
 // ---- GLOBAL locator cache (shared across ALL profiles) ----

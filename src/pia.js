@@ -149,3 +149,79 @@ export const PIA_LOCATION_GROUPS = [
 
 /** Flat list, for backwards compatibility. */
 export const PIA_LOCATIONS = PIA_LOCATION_GROUPS.flatMap((g) => g.locations);
+
+/**
+ * Installed extensions from a profile's Preferences object
+ * (extensions.settings). Pure — unit-testable without Chrome.
+ * Returns [{id, name, popupPath, enabled, path}].
+ */
+export function installedExtensions(prefs) {
+  const settings = prefs?.extensions?.settings || {};
+  return Object.entries(settings).map(([id, entry]) => {
+    const manifest = entry?.manifest || {};
+    return {
+      id,
+      name: String(manifest.name || entry?.name || ""),
+      popupPath:
+        manifest.action?.default_popup ||
+        manifest.browser_action?.default_popup ||
+        "popup.html",
+      // Chrome state: 1 = enabled, 0 = disabled.
+      enabled: entry?.state !== 0,
+      path: entry?.path || "",
+    };
+  });
+}
+
+/**
+ * Find the PIA extension among installed extensions. NEVER trust an
+ * ID invented by an LLM planner (2026-12-25: planner hallucinated
+ * jplhfcldhkaabkjaednfcnifafhdinpb, popup was ERR_BLOCKED_BY_CLIENT,
+ * connect click did nothing). Match the known store ID or the
+ * manifest name; prefer an enabled entry.
+ */
+export function findPiaExtension(prefs) {
+  const all = installedExtensions(prefs);
+  const matches = all.filter(
+    (e) =>
+      e.id === PIA_EXTENSION_ID ||
+      /private internet access/i.test(e.name) ||
+      /\bpia\b/i.test(e.name)
+  );
+  return matches.find((e) => e.enabled) || matches[0] || null;
+}
+
+/** Read a profile's Preferences files and detect PIA. Null if absent. */
+export function detectPiaInProfile(userDataDir, profileDir) {
+  for (const file of ["Secure Preferences", "Preferences"]) {
+    try {
+      const raw = fs.readFileSync(path.join(userDataDir, profileDir, file), "utf8");
+      const found = findPiaExtension(JSON.parse(raw));
+      if (found) return found;
+    } catch {}
+  }
+  return null;
+}
+
+/** Navigation failures that must FAIL an action, never be marked ✓. */
+export function isNavigationError(message) {
+  return /ERR_BLOCKED_BY_CLIENT|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION|ERR_TIMED_OUT|ERR_ABORTED|ERR_FAILED|net::ERR_|is blocked|chrome-error:\/\//i
+    .test(String(message || ""));
+}
+
+/**
+ * PIA popup state from its visible text. Pure.
+ * -> {connected, connecting, loggedOut, vpnIp}
+ */
+export function piaStateFromText(text, hasPasswordField = false) {
+  const t = String(text || "");
+  const ip = t.match(/VPN IP\s*(\d{1,3}(?:\.\d{1,3}){3})/i)?.[1] || "";
+  return {
+    vpnIp: ip,
+    connected:
+      !!ip ||
+      (/\bconnected\b/i.test(t) && !/not connected|disconnected|connecting/i.test(t)),
+    connecting: /\bconnecting\b/i.test(t),
+    loggedOut: !!hasPasswordField || /\blog ?in\b/i.test(t) && /password/i.test(t),
+  };
+}

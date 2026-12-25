@@ -29,10 +29,13 @@ import {
   buildPlanPrompt, parsePlan, normalizeAction, TIER0_TYPES,
   originOf, locatorKey, cachePut, cacheRecord, makeWorkflow,
   substituteVariables, createUsageTracker,
-  evaluateGate, gateOutcome, isRpcClosedError, describeAction,
+  evaluateGate, gateOutcome, isRpcClosedError, describeAction, sanitizePlan,
   buildResumeHistory,
 } from "./hybridLogic.js";
 import { connectPlaywright, createDeterministicExecutor } from "./playwrightExecutor.js";
+import {
+  PIA_EXTENSION_ID, detectPiaInProfile, piaStateFromText, isNavigationError,
+} from "./pia.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -390,10 +393,212 @@ export async function runAgent({
         log(`  💾 Locator cached globally: ${action.role} "${action.name}" → ${v.selector} (trial)`);
       }
     }
+
+    // ---- Deterministic VPN connect (Tier 0, zero AI) ----
+    // Proven method from src/automation.js, adapted: detect the REAL
+    // installed PIA extension from the profile's Preferences (never a
+    // planner-invented ID), open its popup, dismiss onboarding, click
+    // connect with known DOM heuristics, and VERIFY connected state
+    // (VPN IP / "Connected") before returning. Throws on any failure
+    // so gates/retries see the truth instead of a silent no-op.
+    async function vpnConnect(action = {}) {
+      const target = pw?.page || page;
+      const detected =
+        detectPiaInProfile(realUserDataDir, profile.dir) ||
+        detectPiaInProfile(launcherDir, profile.dir);
+      const candidates = [];
+      if (detected) candidates.push(detected);
+      if (!detected || detected.id !== PIA_EXTENSION_ID)
+        candidates.push({ id: PIA_EXTENSION_ID, name: "Private Internet Access", popupPath: "popup.html", enabled: true });
+      log(`[Tier0] vpn_connect: PIA extension ${detected
+        ? `detected in profile "${profile.name}": ${detected.name} (${detected.id}${detected.enabled ? "" : ", DISABLED"})`
+        : `not found in profile Preferences — probing known store ID ${PIA_EXTENSION_ID}`}`);
+      if (detected && !detected.enabled)
+        throw new Error(`PIA extension is installed in profile "${profile.name}" but DISABLED. Enable it in chrome://extensions in that profile, then Run Agent again.`);
+
+      let probe = null;
+      let lastErr = null;
+      for (const ext of candidates) {
+        const popupUrl = `chrome-extension://${ext.id}/${ext.popupPath || "popup.html"}`;
+        log(`[Tier0] Opening PIA popup: ${popupUrl}`);
+        let navError = null;
+        await target.goto(popupUrl).catch((e) => { navError = e; });
+        await sleep(2500);
+        probe = await target.evaluate(() => ({
+          url: location.href,
+          title: document.title,
+          text: (document.body?.innerText || "").slice(0, 600),
+          inputs: document.querySelectorAll("input").length,
+          hasPassword: !!document.querySelector('input[type="password"]'),
+        })).catch(() => null);
+        const blocked = !probe || isNavigationError(navError?.message) ||
+          isNavigationError(probe.text) || /^chrome-error:/i.test(probe.url) ||
+          (probe.inputs === 0 && !probe.text.trim());
+        if (!blocked && probe.url.startsWith(`chrome-extension://${ext.id}/`)) {
+          log(`[Tier0] PIA popup rendered: title="${probe.title}" text="${probe.text.replace(/\s+/g, " ").slice(0, 100)}"`);
+          lastErr = null;
+          break;
+        }
+        lastErr = new Error(
+          `PIA popup did not load at ${popupUrl}` +
+          (navError ? ` (${String(navError.message).split("\n")[0]})` : ` (landed on ${probe?.url || "?"}, blank/blocked)`));
+        log(`[Tier0] ✗ ${lastErr.message}`);
+        probe = null;
+      }
+      if (!probe) {
+        throw new Error(
+          `${lastErr?.message || "PIA popup did not load."} ` +
+          `Extension profile "${profile.name}" mein installed/enabled nazar nahi aa raha — ` +
+          `us profile ke Chrome mein chrome://extensions khol kar check karo ke Private Internet Access installed + enabled hai, phir Run Agent dobara dabao. VPN connect NAHI hua, aage proceed nahi kiya.`);
+      }
+
+      const readState = async () => {
+        const p = await target.evaluate(() => ({
+          text: document.body?.innerText || "",
+          hasPassword: !!document.querySelector('input[type="password"]'),
+        })).catch(() => ({ text: "", hasPassword: false }));
+        return { ...piaStateFromText(p.text, p.hasPassword), text: p.text };
+      };
+
+      // Onboarding (GET STARTED -> SKIP), deterministic.
+      for (let i = 0; i < 6; i++) {
+        const clicked = await target.evaluate(() => {
+          const els = [...document.querySelectorAll("button, a, [role='button']")]
+            .filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+          const t = els.find((e) => /^get started$/i.test((e.textContent || "").trim())) ||
+                    els.find((e) => /^skip$/i.test((e.textContent || "").trim()));
+          if (!t) return null;
+          const label = t.textContent.trim(); t.click(); return label;
+        }).catch(() => null);
+        if (!clicked) break;
+        log(`[Tier0] Dismissed PIA onboarding ("${clicked}").`);
+        await sleep(1200);
+      }
+
+      let state = await readState();
+      if (state.loggedOut) {
+        log("Paused — PIA extension logged out hai. Extension window mein login karo, phir Resume dabao.");
+        onState("paused"); control.resume = false;
+        while (!control.resume && !control.stopped) await sleep(500);
+        if (control.stopped) throw new Error("Stopped by user.");
+        log("Resumed by user."); onState("running");
+        await sleep(1500);
+        state = await readState();
+        if (state.loggedOut)
+          throw new Error("PIA extension abhi bhi logged out hai — login complete karke Run Agent dobara dabao. VPN connect NAHI hua.");
+      }
+      if (state.connected) {
+        log(`[Tier0] ✓ PIA already connected${state.vpnIp ? ` (VPN IP ${state.vpnIp})` : ""}.`);
+        return { ok: true, data: state.text.slice(0, 300) };
+      }
+
+      // Optional region selection (only if planner named one and the
+      // popup does not already show it). Best-effort: the location
+      // gate after this action is the real verification.
+      const wantedRegion = String(action.location || "").trim();
+      if (wantedRegion && !state.text.toLowerCase().includes(wantedRegion.toLowerCase())) {
+        log(`[Tier0] Selecting PIA region: ${wantedRegion}…`);
+        const picked = await target.evaluate(async (loc) => {
+          const sleepIn = (ms) => new Promise((r) => setTimeout(r, ms));
+          const label = [...document.querySelectorAll("button, a, [role='button'], div, span, li")]
+            .filter((e) => /current region/i.test(e.textContent || ""))
+            .sort((a, b) => (a.textContent || "").length - (b.textContent || "").length)[0];
+          if (!label) return false;
+          (label.closest("button, a, [role='button'], li, div") || label).click();
+          await sleepIn(1200);
+          const search = [...document.querySelectorAll("input")]
+            .find((i) => i.offsetParent !== null && i.type !== "password");
+          if (search) {
+            const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(search), "value")?.set;
+            setter ? setter.call(search, loc) : (search.value = loc);
+            search.dispatchEvent(new Event("input", { bubbles: true }));
+            search.dispatchEvent(new Event("change", { bubbles: true }));
+            await sleepIn(1200);
+          }
+          const norm = (v) => (v || "").trim().toLowerCase().replace(/\s+/g, " ");
+          const row = [...document.querySelectorAll("button, a, li, [role='option'], [role='button'], div, span")]
+            .filter((e) => e.offsetParent !== null && norm(e.textContent).includes(norm(loc)))
+            .sort((a, b) => norm(a.textContent).length - norm(b.textContent).length)[0];
+          if (!row) return false;
+          row.click();
+          return true;
+        }, wantedRegion).catch(() => false);
+        log(picked ? `[Tier0] Region "${wantedRegion}" selected.` :
+          `[Tier0] ⚠ Region "${wantedRegion}" picker mein nahi mila — current region par connect kar raha hoon, location gate verify karega.`);
+        await sleep(1500);
+        state = await readState();
+        if (state.connected) {
+          log(`[Tier0] ✓ PIA connected after region select${state.vpnIp ? ` (VPN IP ${state.vpnIp})` : ""}.`);
+          return { ok: true, data: state.text.slice(0, 300) };
+        }
+      }
+
+      if (!state.connecting) {
+        log("[Tier0] Clicking PIA connect/power button…");
+        const clicked = await target.evaluate(() => {
+          const els = [...document.querySelectorAll("button, [role='switch'], [role='button'], input[type='checkbox'], a, div, span")]
+            .filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+          const hint = (e) => `${e.getAttribute("aria-label") || ""} ${e.getAttribute("title") || ""} ${typeof e.className === "string" ? e.className : ""} ${e.id || ""}`;
+          let t =
+            els.find((e) => /power|connect|toggle/i.test(hint(e))) ||
+            els.find((e) => /^(connect|turn on|on|off)$/i.test((e.textContent || "").trim())) ||
+            els.find((e) => e.getAttribute("role") === "switch");
+          if (!t) {
+            // Real PIA main screen: one large circular icon-only power
+            // control near the top (proven fallback from automation.js).
+            t = els.filter((e) => {
+              const r = e.getBoundingClientRect();
+              return e.querySelector("svg") && r.width >= 80 && r.height >= 80 &&
+                r.top < 400 && getComputedStyle(e).cursor === "pointer";
+            }).sort((a, b) => {
+              const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+              return ra.width * ra.height - rb.width * rb.height;
+            })[0];
+          }
+          if (!t) return false;
+          t.click();
+          return true;
+        }).catch(() => false);
+        if (!clicked) {
+          if (!stagehand) throw new Error("PIA connect button deterministic tareeqay se nahi mila aur Stagehand available nahi. Extension window check karo.");
+          log("[Tier0] Connect button nahi mila — ek Tier1 Stagehand act try kar raha hoon…");
+          await tier1Act("Click the power/connect button in the PIA VPN extension popup to turn the VPN on");
+        }
+      } else {
+        log("[Tier0] PIA already connecting — wait kar raha hoon (dobara click nahi, toggle off ho jata).");
+      }
+
+      // Verify: poll for VPN IP / Connected. A click alone is NOT success.
+      for (let i = 0; i < 30; i++) {
+        await sleep(1000);
+        if (control.stopped) throw new Error("Stopped by user.");
+        state = await readState();
+        if (state.connected) {
+          log(`[Tier0] ✓ PIA connected and verified${state.vpnIp ? ` (VPN IP ${state.vpnIp})` : ""}.`);
+          return { ok: true, data: state.text.slice(0, 300) };
+        }
+      }
+      throw new Error(
+        `PIA connect click ho gaya lekin 30s mein connected state verify nahi hua ` +
+        `(popup text: "${state.text.replace(/\s+/g, " ").slice(0, 160)}"). ` +
+        `Extension window mein login/subscription/region check karo. VPN connected NAHI mana gaya — aage proceed nahi hoga.`);
+    }
+
     async function executeRouted(action, stepLabel) {
       if (control.stopped) throw new Error("Stopped by user.");
       const state = await pageState(page);
       const origin = originOf(state.url);
+      if (action.type === "vpn_connect" ||
+          (action.type === "navigate" && /^chrome-extension:\/\//i.test(action.url || ""))) {
+        // Deterministic routine; planner extension IDs are never used.
+        if (action.type === "navigate")
+          log(`${stepLabel} [Tier0] Planner extension URL ignored (${action.url}) — using detected PIA extension instead.`);
+        const r = await vpnConnect(action);
+        usage.tier0();
+        log(`${stepLabel} [Tier0 free] ✓ vpn_connect (verified connected)`);
+        recorded.push({ type: "vpn_connect", location: action.location || "" });
+        return r;
+      }
       if (TIER0_TYPES.includes(action.type)) {
         // Cached locator first (global, validated before reuse).
         let act = { ...action };
@@ -419,6 +624,13 @@ export async function runAgent({
         } catch (e) {
           if (isRpcClosedError(e)) throw e; // connection died: reconnect+retry, not AI repair
           if (key && cache[key]) updateCache(cacheRecord(cache, key, false));
+          if (action.type !== "click" && action.type !== "type") {
+            // Navigate/scroll/wait/read failures are real failures —
+            // a Stagehand "click" repair cannot fix a blocked page
+            // and only masks the error (2026-12-25 VPN log).
+            log(`${stepLabel} [Tier0] ✗ ${e.message}`);
+            throw e;
+          }
           log(`${stepLabel} [Tier0] ✗ ${e.message} — escalating to Tier1 Stagehand (AI repair)…`);
           const instr = action.type === "type"
             ? `type "${action.value}" into the ${action.role || "field"} "${action.name}"`
@@ -537,7 +749,7 @@ export async function runAgent({
     // Replay mode: recorded workflow, zero AI unless a step breaks.
     if (workflow?.actions?.length) {
       log(`▶ Replaying workflow "${workflow.name}" (${workflow.actions.length} actions, variables: ${JSON.stringify(variables)}) — Tier0, zero AI calls unless repair needed.`);
-      const r = await runActions(substituteVariables(workflow.actions, variables), "Replay");
+      const r = await runActions(sanitizePlan(substituteVariables(workflow.actions, variables), workflow.instruction || instruction), "Replay");
       log(usage.summary());
       return {
         status: r.gateStopped ? "gate_stopped" : "done", steps: r.steps, usage: usage.usage,
@@ -555,7 +767,7 @@ export async function runAgent({
           apiKey: c.apiKey, model: c.model,
           prompt: buildPlanPrompt({ instruction, profile, fields, page: state }),
         }));
-        const plan = parsePlan(reply);
+        const plan = sanitizePlan(parsePlan(reply) || [], instruction);
         if (plan?.length) {
           log(`Plan: ${plan.length} actions (${plan.map((a) => a.type).join(", ")})`);
           const r = await runActions(plan, "Plan");
@@ -632,14 +844,36 @@ export async function runAgent({
         continue;
       }
 
+      if (plan.action === "vpn_connect" ||
+          (plan.action === "goto" && /^chrome-extension:\/\//i.test(plan.url || ""))) {
+        // Never navigate a planner-invented extension ID.
+        try {
+          await withRpcRetry(`Step ${step} vpn_connect`, () => vpnConnect(plan));
+          history.push("VPN connected via deterministic PIA routine and verified (VPN IP/Connected state).");
+        } catch (e) {
+          if (control.stopped) throw e;
+          log(`  ✗ vpn_connect failed: ${e.message}`);
+          history.push(`VPN connect FAILED: ${e.message} Do not proceed past any VPN gate; either retry vpn_connect once or finish done reporting the failure.`);
+        }
+        continue;
+      }
+
       if (plan.action === "goto") {
-        if (!/^(https?|chrome-extension|chrome):\/\//i.test(plan.url)) {
+        if (!/^https?:\/\//i.test(plan.url)) {
           history.push(`Rejected invalid URL: ${plan.url}`);
           continue;
         }
-        await page.goto(plan.url).catch((e) => log(`Navigation note: ${e.message}`));
+        let navError = null;
+        await page.goto(plan.url).catch((e) => { navError = e; });
         await sleep(1500);
-        history.push(`Opened ${plan.url}`);
+        const landed = await pageState(page);
+        if (isNavigationError(navError?.message) || isNavigationError(landed.text) ||
+            /^chrome-error:/i.test(landed.url)) {
+          log(`  ✗ Navigation failed: ${plan.url} (${navError?.message || landed.url})`);
+          history.push(`Navigation FAILED to ${plan.url}: ${navError?.message || "blocked/error page"}. That page did NOT load; do not act as if it did.`);
+        } else {
+          history.push(`Opened ${plan.url}`);
+        }
         continue;
       }
 

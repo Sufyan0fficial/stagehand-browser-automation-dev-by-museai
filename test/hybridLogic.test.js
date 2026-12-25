@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   normalizeAction, parsePlan, locatorKey, cachePut, cacheRecord,
   cacheStats, makeWorkflow, substituteVariables, workflowVariables,
-  admission, createUsageTracker,
+  admission, createUsageTracker, sanitizePlan,
 } from "../src/hybridLogic.js";
 
 test("action schema normalizes goto/fill aliases, rejects unknown", () => {
@@ -139,4 +139,51 @@ test("gate survives workflow record/replay normalization round-trip", () => {
   assert.equal(replayed.maxRetries, 2);
   assert.equal(replayed.expect, "yes");
   assert.equal(replayed.failMessage, "VPN not connected");
+});
+
+import {
+  findPiaExtension, installedExtensions, isNavigationError, piaStateFromText,
+  PIA_EXTENSION_ID,
+} from "../src/pia.js";
+
+test("VPN: hallucinated extension ID never navigated, becomes vpn_connect", () => {
+  // Exact user log 2026-12-25: planner invented jplhfcld… ID.
+  const plan = sanitizePlan([
+    { type: "navigate", url: "chrome-extension://jplhfcldhkaabkjaednfcnifafhdinpb/popup.html" },
+    { type: "act", instruction: "Click the connect button on the PIA VPN extension" },
+    { type: "wait", ms: 1000 },
+    { type: "navigate", url: "https://mylocation.org" },
+  ], "Connect VPN, check location, do not proceed if Pakistan");
+  assert.deepEqual(plan.map((a) => a.type), ["vpn_connect", "wait", "navigate"]);
+  assert.ok(!JSON.stringify(plan).includes("jplhfcld"));
+});
+
+test("VPN: planner prompt demands vpn_connect, forbids invented IDs", () => {
+  const prompt = buildPlanPrompt({ instruction: "Connect PIA VPN then open Facebook", profile: {}, fields: {}, page: {} });
+  assert.match(prompt, /vpn_connect/);
+  assert.match(prompt, /NEVER invent an extension ID/);
+});
+
+test("PIA detection from profile Preferences (id or name, enabled first)", () => {
+  const prefs = { extensions: { settings: {
+    jplhfcldhkaabkjaednfcnifafhdinpb: { state: 1, manifest: { name: "Something Else" } },
+    abcdefghijklmnopabcdefghijklmnop: { state: 1, manifest: { name: "Private Internet Access", action: { default_popup: "html/popup.html" } } },
+  }}};
+  const found = findPiaExtension(prefs);
+  assert.equal(found.id, "abcdefghijklmnopabcdefghijklmnop");
+  assert.equal(found.popupPath, "html/popup.html");
+  assert.equal(findPiaExtension({ extensions: { settings: {
+    [PIA_EXTENSION_ID]: { state: 0, manifest: { name: "PIA" } },
+  }}}).enabled, false);
+  assert.equal(findPiaExtension({}), null);
+  assert.equal(installedExtensions(prefs).length, 2);
+});
+
+test("navigation errors and PIA state classification", () => {
+  assert.equal(isNavigationError("page.goto: net::ERR_BLOCKED_BY_CLIENT at chrome-extension://x/popup.html"), true);
+  assert.equal(isNavigationError(""), false);
+  assert.equal(piaStateFromText("Current Region US East VPN IP 185.1.2.3 Connected").connected, true);
+  assert.equal(piaStateFromText("VPN IP - Not Connected").connected, false);
+  assert.equal(piaStateFromText("Connecting…").connecting, true);
+  assert.equal(piaStateFromText("Log in Password", true).loggedOut, true);
 });
