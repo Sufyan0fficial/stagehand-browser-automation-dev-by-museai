@@ -225,3 +225,24 @@ export function piaStateFromText(text, hasPasswordField = false) {
     loggedOut: !!hasPasswordField || /\blog ?in\b/i.test(t) && /password/i.test(t),
   };
 }
+
+/** Classify a blocking prompt visible in the PIA popup. Pure. */
+export function classifyPiaIssue(text) {
+  const t = String(text || "");
+  if (/subscription (has )?expired|renew (your )?subscription|payment (failed|required)|upgrade (to|your)|plan expired/i.test(t))
+    return "subscription/payment problem in PIA popup";
+  if (/log ?in|sign ?in|password|two[- ]factor|verification code/i.test(t))
+    return "PIA login required";
+  if (/permission|allow .*access|grant/i.test(t))
+    return "PIA permission prompt";
+  if (/region (is )?(unavailable|not available)|server (is )?(unavailable|busy|full)/i.test(t))
+    return "selected PIA region/server unavailable";
+  if (/error|failed|unable|could ?n[o']t|try again/i.test(t))
+    return "error shown in PIA popup";
+  return "";
+}
+
+/** VPN failures must pause/stop — never fall back to step loop. Pure. */
+export function isVpnConnectFailure(e) {
+  return !!(e && (e.vpnFailure || e.noStepLoopFallback));
+}

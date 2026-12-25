@@ -187,3 +187,21 @@ test("navigation errors and PIA state classification", () => {
   assert.equal(piaStateFromText("Connecting…").connecting, true);
   assert.equal(piaStateFromText("Log in Password", true).loggedOut, true);
 });
+
+import { classifyPiaIssue, isVpnConnectFailure } from "../src/pia.js";
+import { withTimeout } from "../src/agentLogic.js";
+
+test("PIA popup issue classification + VPN failure tagging", () => {
+  assert.match(classifyPiaIssue("Your subscription has expired. Renew now"), /subscription/);
+  assert.match(classifyPiaIssue("Log in Password"), /login/);
+  assert.match(classifyPiaIssue("Current Region US California IP 1.2.3.4 VPN IP -"), /^$/);
+  assert.equal(isVpnConnectFailure(Object.assign(new Error("x"), { vpnFailure: true })), true);
+  assert.equal(isVpnConnectFailure(new Error("x")), false);
+});
+
+test("withTimeout rejects stuck actions instead of hanging", async () => {
+  await assert.rejects(
+    withTimeout(() => new Promise(() => {}), 20, "Step 1 act"),
+    /timed out after 0s|timed out/);
+  assert.equal(await withTimeout(async () => 42, 1000), 42);
+});

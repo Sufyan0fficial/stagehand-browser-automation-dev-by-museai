@@ -24,6 +24,7 @@ import {
   DEFAULT_GEMINI_MODEL,
   DEFAULT_AGENT_MAX_STEPS,
   normalizeMaxSteps,
+  withTimeout,
 } from "./agentLogic.js";
 import {
   buildPlanPrompt, parsePlan, normalizeAction, TIER0_TYPES,
@@ -35,6 +36,7 @@ import {
 import { connectPlaywright, createDeterministicExecutor } from "./playwrightExecutor.js";
 import {
   PIA_EXTENSION_ID, detectPiaInProfile, piaStateFromText, isNavigationError,
+  classifyPiaIssue, isVpnConnectFailure,
 } from "./pia.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -374,8 +376,9 @@ export async function runAgent({
 
     async function tier1Act(instr) {
       if (!stagehand) throw new Error("Stagehand unavailable (no Gemini key) for AI repair.");
-      const result = await withFallback("act", (c) =>
-        stagehand.act(instr, { model: { modelName: `google/${c.model}`, apiKey: c.apiKey } }));
+      const result = await withTimeout(() => withFallback("act", (c) =>
+        stagehand.act(instr, { model: { modelName: `google/${c.model}`, apiKey: c.apiKey } })),
+        90000, `Stagehand act "${instr.slice(0, 60)}"`);
       if (result?.success === false) throw new Error(`Stagehand act failed: ${instr}`);
       await sleep(900);
     }
@@ -401,7 +404,7 @@ export async function runAgent({
     // connect with known DOM heuristics, and VERIFY connected state
     // (VPN IP / "Connected") before returning. Throws on any failure
     // so gates/retries see the truth instead of a silent no-op.
-    async function vpnConnect(action = {}) {
+    async function vpnConnectOnce(action = {}) {
       const target = pw?.page || page;
       const detected =
         detectPiaInProfile(realUserDataDir, profile.dir) ||
@@ -533,55 +536,166 @@ export async function runAgent({
         }
       }
 
+      // ---- Click diagnostics + robust click sequence ----
+      // 2026-12-25: popup rendered, "clicking connect" logged, state
+      // never changed in 30s. Log the popup's actual controls before/
+      // after every attempt so the next log shows WHAT was clicked.
+      const snapshotControls = async (label) => {
+        const controls = await target.evaluate(() => {
+          const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+          return [...document.querySelectorAll("button, [role='switch'], [role='button'], input, a, select")]
+            .filter(vis).slice(0, 25).map((e) => {
+              const r = e.getBoundingClientRect();
+              return {
+                tag: e.tagName.toLowerCase(), type: e.getAttribute("type") || "",
+                role: e.getAttribute("role") || "",
+                aria: e.getAttribute("aria-label") || "",
+                ariaChecked: e.getAttribute("aria-checked") || "",
+                title: e.getAttribute("title") || "",
+                cls: typeof e.className === "string" ? e.className.slice(0, 60) : "",
+                id: e.id || "", checked: !!e.checked,
+                text: (e.textContent || "").trim().replace(/\s+/g, " ").slice(0, 40),
+                x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2),
+                w: Math.round(r.width), h: Math.round(r.height),
+              };
+            });
+        }).catch(() => []);
+        log(`[Tier0] PIA popup controls (${label}): ` +
+          (controls.length ? controls.map((c) =>
+            `<${c.tag}${c.type ? ":" + c.type : ""}${c.role ? " role=" + c.role : ""}` +
+            `${c.aria ? ` aria="${c.aria}"` : ""}${c.ariaChecked ? ` aria-checked=${c.ariaChecked}` : ""}` +
+            `${c.checked ? " checked" : ""}${c.text ? ` "${c.text}"` : ""}` +
+            `${c.cls ? ` class="${c.cls}"` : ""} @${c.x},${c.y} ${c.w}x${c.h}>`).join(" ") : "(none found)"));
+        return controls;
+      };
+      const originalIp = state.text.match(/\bIP\s*(\d{1,3}(?:\.\d{1,3}){3})/i)?.[1] || "";
+      await snapshotControls("before click");
+      const issue0 = classifyPiaIssue(state.text);
+      if (issue0) log(`[Tier0] ⚠ Popup issue detected: ${issue0} — popup text: "${state.text.replace(/\s+/g, " ").slice(0, 200)}"`);
+
       if (!state.connecting) {
-        log("[Tier0] Clicking PIA connect/power button…");
-        const clicked = await target.evaluate(() => {
-          const els = [...document.querySelectorAll("button, [role='switch'], [role='button'], input[type='checkbox'], a, div, span")]
+        // Candidate targets in order; dedupe by coordinates. Real mouse
+        // click at element centre first (DOM .click() can miss React
+        // handlers / overlay hit-testing), DOM click as fallback.
+        const findTargets = () => target.evaluate(() => {
+          const els = [...document.querySelectorAll("button, [role='switch'], [role='button'], input[type='checkbox'], a, div, span, label")]
             .filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
           const hint = (e) => `${e.getAttribute("aria-label") || ""} ${e.getAttribute("title") || ""} ${typeof e.className === "string" ? e.className : ""} ${e.id || ""}`;
-          let t =
-            els.find((e) => /power|connect|toggle/i.test(hint(e))) ||
-            els.find((e) => /^(connect|turn on|on|off)$/i.test((e.textContent || "").trim())) ||
-            els.find((e) => e.getAttribute("role") === "switch");
-          if (!t) {
-            // Real PIA main screen: one large circular icon-only power
-            // control near the top (proven fallback from automation.js).
-            t = els.filter((e) => {
-              const r = e.getBoundingClientRect();
-              return e.querySelector("svg") && r.width >= 80 && r.height >= 80 &&
-                r.top < 400 && getComputedStyle(e).cursor === "pointer";
-            }).sort((a, b) => {
-              const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
-              return ra.width * ra.height - rb.width * rb.height;
-            })[0];
-          }
-          if (!t) return false;
-          t.click();
-          return true;
-        }).catch(() => false);
-        if (!clicked) {
-          if (!stagehand) throw new Error("PIA connect button deterministic tareeqay se nahi mila aur Stagehand available nahi. Extension window check karo.");
+          const desc = (e, why) => {
+            const r = e.getBoundingClientRect();
+            return { why, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2),
+              label: `${e.tagName.toLowerCase()} aria="${e.getAttribute("aria-label") || ""}" class="${typeof e.className === "string" ? e.className.slice(0, 50) : ""}" text="${(e.textContent || "").trim().slice(0, 30)}"` };
+          };
+          const bySize = (a, b) => { const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect(); return ra.width * ra.height - rb.width * rb.height; };
+          const out = [];
+          const push = (e, why) => { if (e) out.push(desc(e, why)); };
+          push(els.filter((e) => /power|connect|toggle/i.test(hint(e))).sort(bySize)[0], "power/connect hint");
+          push(els.find((e) => e.getAttribute("role") === "switch"), "role=switch");
+          push(els.find((e) => e.tagName === "INPUT" && e.type === "checkbox"), "checkbox input");
+          push(els.filter((e) => /^(connect|turn on)$/i.test((e.textContent || "").trim())).sort(bySize)[0], "connect text");
+          push(els.filter((e) => {
+            const r = e.getBoundingClientRect();
+            return e.querySelector("svg") && r.width >= 80 && r.height >= 80 &&
+              r.top < 400 && getComputedStyle(e).cursor === "pointer";
+          }).sort(bySize)[0], "large circular power icon");
+          const seen = new Set();
+          return out.filter((t) => { const k = `${t.x},${t.y}`; if (seen.has(k)) return false; seen.add(k); return true; });
+        }).catch(() => []);
+        let targets = await findTargets();
+        if (!targets.length) {
+          if (!stagehand) throw Object.assign(new Error("PIA connect button deterministic tareeqay se nahi mila aur Stagehand available nahi. Extension window check karo."), { vpnFailure: true, noStepLoopFallback: true });
           log("[Tier0] Connect button nahi mila — ek Tier1 Stagehand act try kar raha hoon…");
           await tier1Act("Click the power/connect button in the PIA VPN extension popup to turn the VPN on");
+          targets = [];
+        }
+        const textBefore = state.text.replace(/\s+/g, " ").trim();
+        for (const t of targets) {
+          if (control.stopped) throw new Error("Stopped by user.");
+          log(`[Tier0] Clicking PIA connect target (${t.why}): ${t.label} @${t.x},${t.y}…`);
+          let clicked = false;
+          if (target.mouse?.click) {
+            await target.mouse.click(t.x, t.y).then(() => { clicked = true; }).catch(() => {});
+          }
+          if (!clicked) {
+            clicked = await target.evaluate(({ x, y }) => {
+              const e = document.elementFromPoint(x, y);
+              if (!e) return false;
+              (e.closest("button, [role='switch'], [role='button'], a, label") || e).click();
+              return true;
+            }, t).catch(() => false);
+          }
+          log(`[Tier0] Click ${clicked ? "sent" : "FAILED to send"} (${t.why}). Waiting 5s for state change…`);
+          await sleep(5000);
+          state = await readState();
+          await snapshotControls(`after ${t.why} click`);
+          log(`[Tier0] Popup text after click: "${state.text.replace(/\s+/g, " ").slice(0, 200)}"`);
+          const issue = classifyPiaIssue(state.text);
+          if (issue) log(`[Tier0] ⚠ Popup issue: ${issue}`);
+          if (state.connected || state.connecting) break;
+          if (state.text.replace(/\s+/g, " ").trim() !== textBefore) {
+            log("[Tier0] Popup text changed after click — verify phase mein ja raha hoon (dobara click nahi, toggle off ho sakta hai).");
+            break;
+          }
+          log(`[Tier0] State unchanged after ${t.why} click — next target try kar raha hoon…`);
         }
       } else {
         log("[Tier0] PIA already connecting — wait kar raha hoon (dobara click nahi, toggle off ho jata).");
       }
 
-      // Verify: poll for VPN IP / Connected. A click alone is NOT success.
+      // Verify up to 60s: VPN IP present (not "-") / Connected state /
+      // public IP changed. Re-open popup if it closed after click.
+      const popupUrl = `chrome-extension://${(detected || { id: PIA_EXTENSION_ID }).id}/${(detected?.popupPath) || "popup.html"}`;
       for (let i = 0; i < 30; i++) {
-        await sleep(1000);
+        await sleep(2000);
         if (control.stopped) throw new Error("Stopped by user.");
         state = await readState();
-        if (state.connected) {
+        if (!state.text.trim()) {
+          log("[Tier0] Popup blank/closed lag raha hai — dobara khol raha hoon…");
+          await target.goto(popupUrl).catch(() => {});
+          await sleep(2000);
+          state = await readState();
+        }
+        const currentIp = state.text.match(/\bIP\s*(\d{1,3}(?:\.\d{1,3}){3})/i)?.[1] || "";
+        if (state.connected || (state.vpnIp && state.vpnIp !== "-") ||
+            (originalIp && currentIp && currentIp !== originalIp && !/not connected/i.test(state.text))) {
           log(`[Tier0] ✓ PIA connected and verified${state.vpnIp ? ` (VPN IP ${state.vpnIp})` : ""}.`);
           return { ok: true, data: state.text.slice(0, 300) };
         }
+        if (i % 5 === 4)
+          log(`[Tier0] Verify ${((i + 1) * 2)}s/60s — popup text: "${state.text.replace(/\s+/g, " ").slice(0, 160)}"`);
       }
-      throw new Error(
-        `PIA connect click ho gaya lekin 30s mein connected state verify nahi hua ` +
-        `(popup text: "${state.text.replace(/\s+/g, " ").slice(0, 160)}"). ` +
-        `Extension window mein login/subscription/region check karo. VPN connected NAHI mana gaya — aage proceed nahi hoga.`);
+      const issue = classifyPiaIssue(state.text);
+      throw Object.assign(new Error(
+        `PIA connect click ho gaya lekin 60s mein connected state verify nahi hua ` +
+        `(popup text: "${state.text.replace(/\s+/g, " ").slice(0, 200)}"` +
+        `${issue ? `; detected issue: ${issue}` : ""}). ` +
+        `Extension window mein check karo: login hai? subscription active hai? ` +
+        `region selected hai? koi permission/error prompt hai? Ek dafa manually ` +
+        `connect button click karke dekho kya hota hai. VPN connected NAHI mana gaya — aage proceed nahi hoga.`),
+        { vpnFailure: true, noStepLoopFallback: true, popupText: state.text });
+    }
+
+    // VPN failure = PAUSE for user (need_user), never step-loop fallback,
+    // never proceed. Resume retries ONLY vpn_connect; Stop ends the run.
+    async function vpnConnect(action = {}) {
+      for (;;) {
+        try {
+          return await vpnConnectOnce(action);
+        } catch (e) {
+          if (control.stopped || /Stopped by user/.test(e.message || "")) throw e;
+          if (isRpcClosedError(e)) throw e; // reconnect+retry same action
+          e.vpnFailure = true; e.noStepLoopFallback = true;
+          log(`⛔ VPN connect nahi hua — task PAUSED hai, aage proceed NAHI hoga aur step-loop fallback bhi nahi chalega.`);
+          log(`Paused — needs you: ${e.message}`);
+          log(`Extension window mein manually check karo (login / subscription / region / permission), ` +
+            `chaaho to khud connect karke phir Resume dabao — Resume sirf vpn_connect dobara try karega.`);
+          onState("paused"); control.resume = false;
+          while (!control.resume && !control.stopped) await sleep(500);
+          if (control.stopped) throw new Error("Stopped by user.");
+          log("Resumed by user — sirf vpn_connect retry kar raha hoon…");
+          onState("running");
+        }
+      }
     }
 
     async function executeRouted(action, stepLabel) {
@@ -650,8 +764,9 @@ export async function runAgent({
       }
       if (action.type === "extract") {
         log(`${stepLabel} [Tier1] extract: ${action.instruction}`);
-        const result = await withFallback("extract", (c) =>
-          stagehand.extract(action.instruction, { model: { modelName: `google/${c.model}`, apiKey: c.apiKey } }));
+        const result = await withTimeout(() => withFallback("extract", (c) =>
+          stagehand.extract(action.instruction, { model: { modelName: `google/${c.model}`, apiKey: c.apiKey } })),
+          90000, "Stagehand extract");
         const data = typeof result?.data === "string" ? result.data
           : JSON.stringify(result?.data ?? result, null, 2);
         extracted.push(data);
@@ -795,6 +910,7 @@ export async function runAgent({
         // Quota/503 already exhausted the whole model+key chain in
         // withFallback; the step loop would only burn more calls.
         if (/quota khatam|high demand.*saaray models/.test(e.message || "")) throw e;
+        if (isVpnConnectFailure(e)) throw e; // VPN gate: pause/stop only, NEVER step-loop
         if (e.partialExecution) {
           // Resume from the failure point with completed steps marked
           // done — NEVER restart the task from step 1.
@@ -853,7 +969,9 @@ export async function runAgent({
         } catch (e) {
           if (control.stopped) throw e;
           log(`  ✗ vpn_connect failed: ${e.message}`);
-          history.push(`VPN connect FAILED: ${e.message} Do not proceed past any VPN gate; either retry vpn_connect once or finish done reporting the failure.`);
+          return { status: "gate_stopped", output: extracted.join("\n"),
+            summary: `VPN connect failed — task stopped, aage proceed nahi kiya. ${e.message}`,
+            steps: step, usage: usage.usage };
         }
         continue;
       }
@@ -879,10 +997,18 @@ export async function runAgent({
 
       if (plan.action === "act") {
         // Full approval: assigned task executes autonomously, no prompts.
-        const result = await withRpcRetry(`Step ${step} act`, () => withFallback("act", (c) =>
-          stagehand.act(plan.instruction, {
-            model: { modelName: `google/${c.model}`, apiKey: c.apiKey },
-          })));
+        let result;
+        try {
+          result = await withTimeout(() => withRpcRetry(`Step ${step} act`, () => withFallback("act", (c) =>
+            stagehand.act(plan.instruction, {
+              model: { modelName: `google/${c.model}`, apiKey: c.apiKey },
+            }))), 90000, `Step ${step} act`);
+        } catch (e) {
+          if (control.stopped) throw e;
+          log(`  ✗ ${e.message}`);
+          history.push(`Act FAILED/timed out: ${plan.instruction} (${e.message}) Try a different approach; do not repeat the same stuck action.`);
+          continue;
+        }
         const ok = result?.success !== false;
         log(ok ? `  ✓ ${plan.instruction}` : `  ✗ failed: ${plan.instruction}`);
         history.push(`${ok ? "Did" : "Tried but failed"}: ${plan.instruction}`);
@@ -891,10 +1017,18 @@ export async function runAgent({
       }
 
       if (plan.action === "extract") {
-        const result = await withRpcRetry(`Step ${step} extract`, () => withFallback("extract", (c) =>
-          stagehand.extract(plan.instruction, {
-            model: { modelName: `google/${c.model}`, apiKey: c.apiKey },
-          })));
+        let result;
+        try {
+          result = await withTimeout(() => withRpcRetry(`Step ${step} extract`, () => withFallback("extract", (c) =>
+            stagehand.extract(plan.instruction, {
+              model: { modelName: `google/${c.model}`, apiKey: c.apiKey },
+            }))), 90000, `Step ${step} extract`);
+        } catch (e) {
+          if (control.stopped) throw e;
+          log(`  ✗ ${e.message}`);
+          history.push(`Extract FAILED/timed out: ${plan.instruction} (${e.message})`);
+          continue;
+        }
         const data =
           typeof result?.data === "string"
             ? result.data

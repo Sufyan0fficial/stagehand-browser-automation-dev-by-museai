@@ -309,3 +309,20 @@ export function detectProfileChromeState(lines, { realUserDataDir, launcherDir, 
   }
   return { mainOpen, launcherOpen };
 }
+
+/** Reject if fn does not settle within ms (stuck act guard). */
+export async function withTimeout(fn, ms, label = "action") {
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(fn),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const e = new Error(`${label} timed out after ${Math.round(ms / 1000)}s — action stuck tha, rok diya gaya (hang nahi hoga).`);
+          e.actionTimeout = true;
+          reject(e);
+        }, ms);
+      }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
