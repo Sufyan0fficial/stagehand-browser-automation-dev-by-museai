@@ -33,7 +33,7 @@ import {
   evaluateGate, gateOutcome, isRpcClosedError, describeAction, sanitizePlan,
   buildResumeHistory, verifyFor, evaluateVerification, createWorkflowState,
   resolveStateReferences, finalStatus, verificationReport,
-  tabDecision, saveToWorkflowState,
+  tabDecision, saveToWorkflowState, looksLikeErrorPage,
 } from "./hybridLogic.js";
 import { connectPlaywright, createDeterministicExecutor } from "./playwrightExecutor.js";
 import {
@@ -973,8 +973,12 @@ export async function runAgent({
           const st = await pageState(page);
           log(`${stepLabel} [Verify] page state: url=${st.url} title="${st.title}" text="${st.text.slice(0, 160)}"`);
           if (attempt < 2) {
-            log(`${stepLabel} [Verify] recovery retry ${attempt + 1}/2 (escalating execution tier where applicable)…`);
-            await sleep(400);
+            // Rate-limit/error page: bounded backoff before
+            // re-navigating instead of hammering the site.
+            const errorPage = looksLikeErrorPage({ title: st.title, text: st.text });
+            const backoffMs = errorPage ? (attempt === 0 ? 3000 : 6000) : 400;
+            log(`${stepLabel} [Verify] recovery retry ${attempt + 1}/2${errorPage ? ` — error/rate-limit page, waiting ${backoffMs / 1000}s before retry` : " (escalating execution tier where applicable)"}…`);
+            await sleep(backoffMs);
           }
         }
         const record = { step: i + 1, type: action.type, critical: action.critical,

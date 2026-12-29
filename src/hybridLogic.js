@@ -164,6 +164,60 @@ export function scrollMovement(before = {}, after = {}, direction = "down") {
   const contentMoved = !!visBefore && !!visAfter && visBefore !== visAfter;
   return { moved: positionMoved || contentMoved, delta, positionMoved, contentMoved };
 }
+
+/**
+ * Normalize a URL (or urlIncludes fragment) for comparison.
+ * Equivalent spellings of the same resource must not false-fail
+ * verification (2026-12-30 live log: planner expected
+ * "Playwright_(software)", browser landed on
+ * ".../wiki/Playwright(software)" — same page, raw includes failed
+ * all retries and the run died at step 1). Normalization: percent-
+ * decoding (repeated, malformed sequences left as-is), underscores
+ * and spaces treated equivalently (dropped, so "Playwright_(x)",
+ * "Playwright (x)", "Playwright%20(x)" and "Playwright(x)" match),
+ * scheme/host lowercased, default ports and trailing slash dropped.
+ * Genuinely different paths/hosts still differ after normalization.
+ */
+export function normalizeUrlForCompare(value) {
+  let s = String(value ?? "").trim();
+  for (let i = 0; i < 3; i++) {
+    try {
+      const decoded = decodeURIComponent(s);
+      if (decoded === s) break;
+      s = decoded;
+    } catch { break; }
+  }
+  // Lowercase scheme + host when present; path stays case-sensitive.
+  s = s.replace(/^([a-z][a-z0-9+.-]*:\/\/)([^\/?#]+)/i,
+    (m, scheme, host) => scheme.toLowerCase() +
+      host.toLowerCase().replace(/:(80|443)$/, ""));
+  s = s.replace(/[_\s]+/g, "");
+  if (s.length > 1) s = s.replace(/\/+$/, "");
+  return s;
+}
+/** Does actualUrl contain the expected fragment, spelling-tolerantly? */
+export function urlIncludesMatch(actualUrl, expectedFragment) {
+  const expected = normalizeUrlForCompare(expectedFragment);
+  if (!expected) return false;
+  return normalizeUrlForCompare(actualUrl).includes(expected);
+}
+/**
+ * Strong error/rate-limit page signals (generic, no site logic).
+ * A navigate that lands on such a page has NOT completed even if
+ * the URL matches — retry after a bounded backoff instead of
+ * hammering, and never report it verified.
+ */
+export function looksLikeErrorPage(probe = {}) {
+  const title = String(probe.title || "");
+  const text = String(probe.text || "").slice(0, 2000);
+  if (/too many requests|rate.?limit|temporarily unavailable|service unavailable|bad gateway|gateway time.?out/i.test(`${title} ${text}`))
+    return true;
+  if (/\berror\b/i.test(title) &&
+      /\b(429|500|502|503|504)\b|please try again|try again later/i.test(text))
+    return true;
+  return false;
+}
+
 /**
  * Evaluate a verification against a DOM probe snapshot.
  * probe: {url,title,text,scrollY,selectorExists,selectorVisible,
@@ -176,7 +230,11 @@ export function evaluateVerification(verify, probe = {}, before = {}) {
   const text = String(probe.text || "");
   const checks = [];
   const add = (ok, label) => checks.push({ ok: !!ok, label });
-  if (v.urlIncludes) add(String(probe.url || "").includes(v.urlIncludes), `url contains "${v.urlIncludes}" (actual: ${probe.url || "?"})`);
+  if (v.urlIncludes) add(urlIncludesMatch(probe.url, v.urlIncludes), `url contains "${v.urlIncludes}" (actual: ${probe.url || "?"})`);
+  // Landing on a rate-limit/error page is not a completed navigate,
+  // even when the URL itself matches.
+  if ((v.urlIncludes || v.kind === "page_loaded" || v.kind === "url") && looksLikeErrorPage(probe))
+    add(false, `not an error/rate-limit page (title: "${String(probe.title || "").slice(0, 60)}")`);
   if (v.textIncludes) add(text.toLowerCase().includes(v.textIncludes.toLowerCase()), `page text contains "${v.textIncludes}"`);
   if (v.selector) add(probe.selectorExists && probe.selectorVisible !== false, `selector ${v.selector} exists+visible`);
   if (v.selectorTextIncludes) add(String(probe.selectorText || "").toLowerCase().includes(v.selectorTextIncludes.toLowerCase()), `selected item displayed: "${v.selectorTextIncludes}" (actual: "${String(probe.selectorText || "").slice(0, 80)}")`);
@@ -415,7 +473,7 @@ export function buildPlanPrompt({ instruction, profile, fields, page }) {
     "TABS: navigate reuses an existing tab for the same site automatically. Use new_tab ONLY for a different site than the current tab, or when the task explicitly needs two tabs side by side. NEVER emit new_tab twice for the same site — the router will reuse the first tab instead of opening a duplicate (set \"allowDuplicate\":true only if a second tab for the same site is genuinely required).",
     "STATE: every read/extract/decision MUST carry \"saveAs\":\"key\"; later actions reference the value as {{state.key}} (in value/instruction/url/verify). Never re-guess a value you already extracted.",
     '{"type":"done","output":"result if asked, else empty","summary":"what was accomplished"}',
-    "VERIFICATION (critical): execution is NOT completion. Every important action MUST carry a \"verify\" completion condition checked deterministically in the DOM. Examples: navigate -> {\"verify\":{\"urlIncludes\":\"wikipedia.org\"}}; search -> {\"verify\":{\"selector\":\".searchresults, .mw-search-results\",\"minCount\":1}} or textIncludes; type -> {\"verify\":{\"valueEquals\":\"exact text typed\"}}; selection/check-in -> {\"verify\":{\"textIncludes\":\"selected item name\"}}; submission/post -> {\"verify\":{\"textIncludes\":\"success text or posted content\",\"enabled\":true}} — an empty composer with a disabled submit button is FAILURE, never done. extract -> add \"saveAs\":\"key\" so later actions can reference {{state.key}} instead of guessing. If verification fails the router retries/escalates and the final status is PARTIAL/FAILED — never claim done unless the final state proves it.",
+    "VERIFICATION (critical): execution is NOT completion. Every important action MUST carry a \"verify\" completion condition checked deterministically in the DOM. Examples: navigate -> {\"verify\":{\"urlIncludes\":\"wikipedia.org\"}}; For urlIncludes copy a stable substring VERBATIM from the actual target URL in the task — never invent a canonicalized variant (no added underscores, spaces or re-encoding); prefer the hostname or a short path fragment exactly as given; search -> {\"verify\":{\"selector\":\".searchresults, .mw-search-results\",\"minCount\":1}} or textIncludes; type -> {\"verify\":{\"valueEquals\":\"exact text typed\"}}; selection/check-in -> {\"verify\":{\"textIncludes\":\"selected item name\"}}; submission/post -> {\"verify\":{\"textIncludes\":\"success text or posted content\",\"enabled\":true}} — an empty composer with a disabled submit button is FAILURE, never done. extract -> add \"saveAs\":\"key\" so later actions can reference {{state.key}} instead of guessing. If verification fails the router retries/escalates and the final status is PARTIAL/FAILED — never claim done unless the final state proves it.",
     "CONDITIONAL GATES (critical): whenever the task contains a condition — \"if X then do not proceed / stop / only continue if / verify before / retry until\" — you MUST emit a decision GATE at that point, never a plain decision. The router enforces it deterministically: if the answer does not match \"expect\", the plan stops or retries and later actions do NOT run.",
     'Gate fields: "expect" = the exact answer that allows proceeding (prefer "yes"/"no" and phrase the question so the proceeding answer is clear); "onFail" = {"action":"stop"} OR {"action":"retry_from_step","step":N,"maxRetries":2} where N is the 1-based number of the earlier action to retry from (actions are numbered from 1 in plan order); "failMessage" = clear reason. Example — task says connect VPN, verify location is not Pakistan, if still Pakistan retry VPN and do not open Facebook: ... {"type":"extract","instruction":"detected city, region, country"}, {"type":"decision","question":"Is the detected country different from Pakistan (VPN connected)?","expect":"yes","onFail":{"action":"retry_from_step","step":1,"maxRetries":2},"failMessage":"VPN not connected (still Pakistan) — not proceeding"}, then the Facebook actions AFTER the gate.',
     "VPN/PIA (critical): if the task mentions connecting a VPN / PIA extension, emit {\"type\":\"vpn_connect\",\"location\":\"region/city if named, else empty\"} as the FIRST action. The router opens the REAL installed extension (detected from the profile), clicks connect and verifies — deterministically, no AI. NEVER navigate to a chrome-extension:// URL and NEVER invent an extension ID; you cannot know it. Do not add a separate act to click the connect button; vpn_connect does it. Then verify location (navigate mylocation.org, extract, decision GATE) as the task requires.",

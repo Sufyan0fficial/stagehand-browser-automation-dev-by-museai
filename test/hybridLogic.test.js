@@ -395,3 +395,38 @@ test("state carry-forward: saveAs + auto-key, resolvable later, log truncated", 
   assert.equal(next.value, "Weather in Denver");
   assert.equal(next.verify.textIncludes, long);
 });
+
+// ---- URL verification normalization (2026-12-30 live log) ----
+import { normalizeUrlForCompare, urlIncludesMatch, looksLikeErrorPage } from "../src/hybridLogic.js";
+
+test("REGRESSION underscore variant does not false-fail navigate verify", () => {
+  // Exact live case: planner expected Playwright_(software), browser
+  // landed on Playwright(software) — same page, must PASS.
+  const verdict = evaluateVerification(
+    { urlIncludes: "Playwright_(software)" },
+    { url: "https://en.wikipedia.org/wiki/Playwright(software)",
+      title: "Playwright(software) - Wikipedia", text: "Playwright is a framework" });
+  assert.equal(verdict.passed, true, verdict.evidence);
+  // Space / percent-encoded spellings of the same resource match too.
+  assert.ok(urlIncludesMatch("https://en.wikipedia.org/wiki/Playwright%20(software)", "Playwright_(software)"));
+  assert.ok(urlIncludesMatch("https://en.wikipedia.org/wiki/Playwright_(software)", "Playwright (software)"));
+  assert.ok(urlIncludesMatch("HTTPS://EN.Wikipedia.ORG:443/wiki/Playwright/", "en.wikipedia.org/wiki/Playwright"));
+  assert.equal(normalizeUrlForCompare("https://x.com/a_b%20c"), "https://x.com/abc");
+});
+
+test("genuinely different URL still fails verification", () => {
+  assert.equal(urlIncludesMatch("https://en.wikipedia.org/wiki/Selenium_(software)", "Playwright_(software)"), false);
+  const verdict = evaluateVerification(
+    { urlIncludes: "Playwright_(software)" },
+    { url: "https://example.com/wiki/Other", title: "Other", text: "hi" });
+  assert.equal(verdict.passed, false);
+});
+
+test("error/rate-limit page fails navigate verify even when URL matches", () => {
+  const probe = { url: "https://en.wikipedia.org/wiki/Playwright(software)",
+    title: "Wikimedia Error",
+    text: "Error Too many requests. Please email noc@wikimedia.org for more information." };
+  assert.equal(looksLikeErrorPage(probe), true);
+  assert.equal(evaluateVerification({ urlIncludes: "Playwright_(software)" }, probe).passed, false);
+  assert.equal(looksLikeErrorPage({ title: "Playwright - Wikipedia", text: "framework" }), false);
+});
