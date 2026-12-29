@@ -7,6 +7,8 @@
 // screenshot. Element lookup: CSS selector, or role + accessible name
 // (validated: element must exist, be visible, and name must match).
 
+import { scrollMovement } from "./hybridLogic.js";
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export async function connectPlaywright(cdpUrl, log = () => {}) {
@@ -112,13 +114,58 @@ export function createDeterministicExecutor({ page, pwPage = null, log = () => {
         const submitBtn = [...document.querySelectorAll("button, [role=button], input[type=submit]")]
           .find((e) => /post|submit|publish|send|share|save|create/i.test(
             (e.getAttribute("aria-label") || "") + " " + (e.innerText || e.value || "")));
-        return { url: location.href, title: document.title, text,
-          scrollY: window.scrollY || document.documentElement.scrollTop || 0,
+        // Visible-content sample: text of elements actually in the
+        // viewport. Unlike body text (header never changes), this
+        // changes when a scroll really moves the view.
+        const visibleText = (() => {
+          const seen = new Set(); const parts = [];
+          for (const fx of [0.25, 0.5, 0.75]) for (const fy of [0.2, 0.5, 0.8]) {
+            let el = document.elementFromPoint(innerWidth * fx, innerHeight * fy);
+            for (let d = 0; el && d < 4 && !(el.innerText || "").trim(); d++) el = el.parentElement;
+            const t = (el?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 120);
+            if (t && !seen.has(t)) { seen.add(t); parts.push(t); }
+          }
+          return parts.join(" | ").slice(0, 600);
+        })();
+        const docEl = document.documentElement;
+        return { url: location.href, title: document.title, text, visibleText,
+          scrollY: window.scrollY || docEl.scrollTop || 0,
+          maxScroll: Math.max(0, (docEl.scrollHeight || 0) - innerHeight),
+          viewportHeight: innerHeight,
           selectorExists, selectorVisible, selectorText, count,
           inputValue: String(inputValue), submitDisabled: !!(submitBtn && (submitBtn.disabled || submitBtn.getAttribute("aria-disabled") === "true")) };
       }`, { verify, action });
       return snap || { url: "", text: "" };
     } catch { return { url: "", text: "" }; }
+  }
+
+  // Poll a condition instead of sleeping a fixed time: returns as
+  // soon as fn() is truthy, or after timeoutMs (last value).
+  async function pollUntil(fn, timeoutMs = 1500, intervalMs = 100) {
+    const deadline = Date.now() + timeoutMs;
+    let last = await fn().catch(() => null);
+    while (!last && Date.now() < deadline) {
+      await sleep(intervalMs);
+      last = await fn().catch(() => null);
+    }
+    return last;
+  }
+
+  async function scrollSnapshot() {
+    const p = await probe({}, {});
+    return { scrollY: p.scrollY || 0, visibleText: p.visibleText || "",
+      maxScroll: p.maxScroll || 0, viewportHeight: p.viewportHeight || 0, url: p.url || "" };
+  }
+
+  // Wait (polling) until the scroll position/visible content moves.
+  async function waitForScrollMovement(before, direction, timeoutMs = 900) {
+    let after = await scrollSnapshot();
+    const deadline = Date.now() + timeoutMs;
+    while (!scrollMovement(before, after, direction).moved && Date.now() < deadline) {
+      await sleep(100);
+      after = await scrollSnapshot();
+    }
+    return after;
   }
 
   async function execute(action) {
@@ -137,8 +184,15 @@ export function createDeterministicExecutor({ page, pwPage = null, log = () => {
         // and the next click silently did nothing (2026-12-25).
         let navError = null;
         await target.goto(action.url).catch((e) => { navError = e; });
-        await sleep(1200);
-        const probe = await target.evaluate(() => ({
+        // goto already waits for load; poll briefly for body content
+        // instead of a fixed 1200ms sleep on every navigation.
+        const probe = await pollUntil(async () => {
+          const p = await target.evaluate(() => ({
+            url: location.href,
+            text: (document.body?.innerText || "").slice(0, 300),
+          })).catch(() => null);
+          return p && (p.text.trim() || /^chrome(-extension)?:/i.test(p.url)) ? p : null;
+        }, 1500) || await target.evaluate(() => ({
           url: location.href,
           text: (document.body?.innerText || "").slice(0, 300),
         })).catch(() => null);
@@ -159,10 +213,61 @@ export function createDeterministicExecutor({ page, pwPage = null, log = () => {
         return { ok: true };
       }
       case "scroll": {
-        const dy = (action.direction === "up" ? -1 : 1) * (action.amount || 600);
-        await evalInPage(`({dy}) => { window.scrollBy(0, dy); return true; }`, { dy });
-        await sleep(600);
-        return { ok: true };
+        // Verified scroll: snapshot before, try window scroll, then
+        // the main scrollable container, then a real mouse wheel
+        // over the content area. Success ONLY if position/visible
+        // content actually moved — previously scrollBy returned ok
+        // unconditionally even when nothing moved (2026-12-29).
+        const direction = action.direction === "up" ? "up" : "down";
+        const dy = (direction === "up" ? -1 : 1) * (action.amount || 600);
+        const before = await scrollSnapshot();
+        log(`[Tier0] scroll ${direction} ${Math.abs(dy)}px: before scrollY=${before.scrollY} maxScroll=${before.maxScroll} url=${before.url}`);
+        let after = before, method = "";
+        const attempts = [
+          ["window.scrollBy", async () => {
+            await evalInPage(`({dy}) => { window.scrollBy({top: dy, behavior: "instant"}); return true; }`, { dy });
+          }],
+          ["scrollable-container", async () => {
+            await evalInPage(`({dy}) => {
+              const els = [...document.querySelectorAll("*")].filter((el) => {
+                const st = getComputedStyle(el);
+                return el.scrollHeight > el.clientHeight + 50 &&
+                  /(auto|scroll)/.test(st.overflowY) && el.clientHeight > innerHeight * 0.4;
+              }).sort((a, b) => b.clientHeight - a.clientHeight);
+              if (els[0]) { els[0].scrollBy({top: dy, behavior: "instant"}); return true; }
+              return false;
+            }`, { dy });
+          }],
+          ["mouse-wheel", async () => {
+            if (!pwPage?.mouse) throw new Error("no Playwright page for mouse wheel");
+            const vp = pwPage.viewportSize?.() || { width: 1280, height: 800 };
+            await pwPage.mouse.move(Math.floor(vp.width / 2), Math.floor(vp.height / 2));
+            await pwPage.mouse.wheel(0, dy);
+          }],
+        ];
+        for (const [name, attempt] of attempts) {
+          try { await attempt(); } catch (e) {
+            log(`[Tier0] scroll attempt ${name} unavailable: ${e.message}`);
+            continue;
+          }
+          after = await waitForScrollMovement(before, direction);
+          if (scrollMovement(before, after, direction).moved) { method = name; break; }
+          log(`[Tier0] scroll attempt ${name}: no movement (scrollY=${after.scrollY}), trying next method…`);
+        }
+        const m = scrollMovement(before, after, direction);
+        log(`[Tier0] scroll ${direction}: ${before.scrollY} -> ${after.scrollY} (delta ${m.delta}${method ? `, via ${method}` : ""}${m.contentMoved ? ", visible content changed" : ""})`);
+        if (!m.moved) {
+          const atEdge = direction === "down"
+            ? before.maxScroll > 0 && before.scrollY >= before.maxScroll - 2
+            : before.scrollY <= 2;
+          throw new Error(
+            `Scroll did not move: scrollY ${before.scrollY} -> ${after.scrollY} ` +
+            `(maxScroll=${before.maxScroll}, url=${before.url})` +
+            (atEdge ? ` — already at the ${direction === "down" ? "bottom" : "top"} of the page.` :
+              before.maxScroll === 0 ? " — page has no scrollable height (content fits viewport or inner container)." :
+              " — window, container and mouse-wheel attempts all failed to move it."));
+        }
+        return { ok: true, data: `scrolled ${direction}: ${before.scrollY} -> ${after.scrollY}` };
       }
       case "wait":
         await sleep(action.ms || 1000);
@@ -176,7 +281,8 @@ export function createDeterministicExecutor({ page, pwPage = null, log = () => {
           await evalInPage(`(a) => { const el = findEl(a.selector, a.role, a.name);
             el.scrollIntoView({block:"center"}); el.click(); return true; }`, action);
         }
-        await sleep(900);
+        // Settle on readyState instead of a fixed 900ms sleep.
+        await pollUntil(() => evalInPage(`() => document.readyState === "complete"`, {}), 900);
         return { ok: true, selector: v.selector };
       }
       case "type": {
@@ -194,7 +300,10 @@ export function createDeterministicExecutor({ page, pwPage = null, log = () => {
             el.dispatchEvent(new Event("change", {bubbles:true}));
             return true; }`, action);
         }
-        await sleep(500);
+        await pollUntil(async () => {
+          const p = await probe({}, action);
+          return String(p.inputValue ?? "") === String(action.value ?? "");
+        }, 500);
         return { ok: true, selector: v.selector };
       }
       case "read": {

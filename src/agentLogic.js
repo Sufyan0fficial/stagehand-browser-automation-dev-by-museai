@@ -80,9 +80,10 @@ export function buildPlannerPrompt({ instruction, profile, fields, history, page
     "",
     "Choose exactly one action:",
     '{"action":"vpn_connect","location":"region/city if named, else empty","reason":"..."} — connect PIA VPN deterministically (router detects the real installed extension, clicks connect, verifies). Use this FIRST whenever the task mentions VPN/PIA. NEVER goto a chrome-extension:// URL and NEVER invent an extension ID.',
-    '{"action":"goto","url":"https://...","reason":"..."} — open a website',
+    '{"action":"goto","url":"https://...","reason":"..."} — open a website (reuses an existing tab for the same site)',
+    '{"action":"scroll","direction":"down","amount":600,"reason":"..."} — scroll the current page deterministically; movement is verified, never use act for scrolling',
     '{"action":"act","instruction":"click the Login button / type X into the email field","reason":"..."} — one concrete UI action on the current page',
-    '{"action":"extract","instruction":"what data to read from this page","reason":"..."} — read data from the page',
+    '{"action":"extract","instruction":"what data to read from this page","saveAs":"key","reason":"..."} — read data from the page and save it to workflow state as {{state.key}}',
     '{"action":"need_user","message":"what the user must do manually (CAPTCHA, OTP, 2FA, password)","reason":"..."} — pause for the user',
     '{"action":"done","output":"result text if the task asked for output, otherwise empty string","summary":"what was accomplished","reason":"..."} — task complete',
     "",
@@ -111,12 +112,15 @@ export function parsePlannerResponse(text) {
     return null;
   }
   const action = String(obj.action || "").toLowerCase();
-  if (!["goto", "act", "extract", "need_user", "done", "vpn_connect"].includes(action)) {
+  if (!["goto", "act", "extract", "need_user", "done", "vpn_connect", "scroll"].includes(action)) {
     return null;
   }
   return {
     action,
     url: typeof obj.url === "string" ? obj.url : "",
+    direction: obj.direction === "up" ? "up" : "down",
+    amount: Number(obj.amount) || 600,
+    saveAs: typeof obj.saveAs === "string" ? obj.saveAs : "",
     instruction: typeof obj.instruction === "string" ? obj.instruction : "",
     message: typeof obj.message === "string" ? obj.message : "",
     output: typeof obj.output === "string" ? obj.output : "",

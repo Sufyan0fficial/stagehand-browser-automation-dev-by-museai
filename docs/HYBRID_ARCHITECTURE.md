@@ -100,3 +100,39 @@ report "Completed all requested tasks."
   SUCCESS), state references, Wikipedia/MDN dynamic-plan simulation
   with mocked DOM probes. No headless browser agent-side, so the live
   Wikipedia/MDN run is on the user's machine (task text in report).
+
+## Generic engine reliability fixes (2026-12-29)
+
+Root causes found from the user's recording/log reports (scroll not
+triggering, duplicate tabs, values not carried forward, idle waits):
+
+- Scroll: Tier-0 `scroll` did `window.scrollBy` and returned ok
+  unconditionally; the verification probe compared body-text prefix
+  (page header — never changes on scroll). Fix: probe now samples
+  VISIBLE viewport text; executor snapshots scrollY/visible content
+  before, tries window scroll → main scrollable container → real
+  mouse wheel over the content area, polling for actual movement,
+  logs before/after, and FAILS with evidence (incl. already-at-edge /
+  no-scrollable-height) if nothing moved. Step-loop planner also got
+  a deterministic `scroll` action instead of AI `act` guesses.
+- Duplicate tabs: `new_tab` always opened a fresh tab, so repeated
+  planner new_tab actions for one site reset the page each time.
+  Fix: `tabDecision` guard — navigate reuses an existing same-origin
+  tab; a second new_tab for an origin already opened in the run
+  reuses that tab unless the plan sets `allowDuplicate:true`.
+- State carry-forward: Tier-0 `read` results were returned and
+  dropped; extract without `saveAs` was lost; step-loop extract
+  referenced an undefined `action` variable (ReferenceError). Fix:
+  `saveToWorkflowState` for read/extract/decision/type-saveAs, with
+  auto-key (`extracted_N` + `lastExtract`) and a truncated log line;
+  planner prompts require `saveAs` on read/extract.
+- Idle waiting: fixed sleeps after navigate (1200ms), new_tab
+  (1200ms), click (900ms), type (500ms), Tier-1 act (900ms) and the
+  router's 700ms post-action sleep replaced with polling on concrete
+  conditions (body content, readyState, input value, verification
+  probe), keeping the same timeout ceilings.
+
+Tests: 52/52 agent-side (scroll no-movement failure + movement
+success with fake page, duplicate-tab guard, state carry-forward).
+Not live-verified agent-side (no Chrome/Gemini key here); the user's
+Wikipedia scroll run is the proof.

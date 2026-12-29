@@ -33,6 +33,7 @@ import {
   evaluateGate, gateOutcome, isRpcClosedError, describeAction, sanitizePlan,
   buildResumeHistory, verifyFor, evaluateVerification, createWorkflowState,
   resolveStateReferences, finalStatus, verificationReport,
+  tabDecision, saveToWorkflowState,
 } from "./hybridLogic.js";
 import { connectPlaywright, createDeterministicExecutor } from "./playwrightExecutor.js";
 import {
@@ -378,6 +379,38 @@ export async function runAgent({
       }
     }
     const recorded = [];
+    // Origins this run already opened a tab for — duplicate-tab guard.
+    const openedTabOrigins = new Set();
+
+    async function tabUrls() {
+      pages = await browser.context.pages();
+      const urls = [];
+      for (const p of pages) urls.push((await pageState(p)).url);
+      return urls;
+    }
+    async function switchToTab(idx) {
+      pages = await browser.context.pages();
+      page = pages[Math.max(0, Math.min(pages.length - 1, idx))];
+      try { await browser.context.setActivePage(page); } catch {}
+      wfState.currentTab = pages.indexOf(page);
+      executor = createDeterministicExecutor({
+        page, pwPage: pw?.context?.pages()?.[wfState.currentTab] || pw?.page, log });
+      const st = await pageState(page);
+      wfState.currentUrl = st.url;
+      return st;
+    }
+    // Wait until the current page shows content at the expected
+    // origin (polling) instead of a fixed sleep after tab opens.
+    async function waitForPageContent(origin, timeoutMs = 4000) {
+      const deadline = Date.now() + timeoutMs;
+      let st = await pageState(page);
+      while (Date.now() < deadline &&
+             !(st.text.trim() && (!origin || originOf(st.url) === origin))) {
+        await sleep(200);
+        st = await pageState(page);
+      }
+      return st;
+    }
 
     async function tier1Act(instr) {
       if (!stagehand) throw new Error("Stagehand unavailable (no Gemini key) for AI repair.");
@@ -385,7 +418,7 @@ export async function runAgent({
         stagehand.act(instr, { model: { modelName: `google/${c.model}`, apiKey: c.apiKey } })),
         90000, `Stagehand act "${instr.slice(0, 60)}"`);
       if (result?.success === false) throw new Error(`Stagehand act failed: ${instr}`);
-      await sleep(900);
+      await waitForPageContent("", 900);
     }
     async function learnLocator(action) {
       // After AI found/clicked it, derive a selector from DOM so the
@@ -709,22 +742,43 @@ export async function runAgent({
       wfState.currentUrl = state.url;
       const origin = originOf(state.url);
       if (action.type === "new_tab" || action.type === "switch_tab") {
-        pages = await browser.context.pages();
-        if (action.type === "new_tab") {
-          page = await browser.context.newPage();
-          pages = await browser.context.pages();
-          if (action.url) await page.goto(action.url).catch((e) => { throw new Error(`New tab navigation failed: ${e.message}`); });
-          await sleep(1200);
-        } else {
-          const idx = Math.max(0, Math.min(pages.length - 1, Math.floor(action.amount) || 0));
-          page = pages[idx];
+        if (action.type === "switch_tab") {
+          const st = await switchToTab(Math.floor(action.amount) || 0);
+          usage.tier0();
+          log(`${stepLabel} [Tier0 free] ✓ switch_tab (tab ${wfState.currentTab}: ${st.url})`);
+          recorded.push(action);
+          return { ok: true, data: st.url };
         }
-        try { await browser.context.setActivePage(page); } catch {}
-        wfState.currentTab = pages.indexOf(page);
-        executor = createDeterministicExecutor({ page, pwPage: pw?.context?.pages()?.[wfState.currentTab] || pw?.page, log });
+        // Duplicate-tab guard: a second new_tab for an origin this
+        // run already opened reuses that tab (navigating it if the
+        // URL differs) instead of resetting the site in a fresh tab.
+        const decision = tabDecision(await tabUrls(), action.url, {
+          explicitNewTab: true,
+          openedOrigins: [...openedTabOrigins],
+          allowDuplicate: action.allowDuplicate,
+        });
+        if (decision.action === "reuse") {
+          let st = await switchToTab(decision.index);
+          log(`${stepLabel} [Tier0] Duplicate-tab guard: ${decision.origin} already open in tab ${decision.index} — reusing it instead of opening another tab.`);
+          if (action.url && st.url !== action.url) {
+            await executor.execute({ type: "navigate", url: action.url });
+            st = await waitForPageContent(decision.origin);
+          }
+          usage.tier0();
+          log(`${stepLabel} [Tier0 free] ✓ new_tab (reused tab ${wfState.currentTab}: ${st.url})`);
+          recorded.push(action);
+          return { ok: true, data: st.url };
+        }
+        page = await browser.context.newPage();
+        pages = await browser.context.pages();
+        if (decision.origin) openedTabOrigins.add(decision.origin);
+        await switchToTab(pages.indexOf(page));
+        if (action.url) {
+          await page.goto(action.url).catch((e) => { throw new Error(`New tab navigation failed: ${e.message}`); });
+        }
+        const st = await waitForPageContent(decision.origin);
         usage.tier0();
-        const st = await pageState(page); wfState.currentUrl = st.url;
-        log(`${stepLabel} [Tier0 free] ✓ ${action.type} (tab ${wfState.currentTab}: ${st.url})`);
+        log(`${stepLabel} [Tier0 free] ✓ new_tab (tab ${wfState.currentTab}: ${st.url})`);
         recorded.push(action);
         return { ok: true, data: st.url };
       }
@@ -740,6 +794,17 @@ export async function runAgent({
         return r;
       }
       if (TIER0_TYPES.includes(action.type)) {
+        // Navigate reuses an existing same-origin tab instead of
+        // leaving the work split across duplicate tabs.
+        if (action.type === "navigate" && action.url &&
+            originOf(action.url) && originOf(action.url) !== origin) {
+          const decision = tabDecision(await tabUrls(), action.url, {});
+          if (decision.action === "reuse") {
+            await switchToTab(decision.index);
+            log(`${stepLabel} [Tier0] Reusing existing tab ${decision.index} for ${decision.origin} (navigate).`);
+          }
+          openedTabOrigins.add(originOf(action.url));
+        }
         // Cached locator first (global, validated before reuse).
         let act = { ...action };
         let key = "";
@@ -759,6 +824,16 @@ export async function runAgent({
             updateCache(cachePut(cache, { origin, role: action.role, name: action.name, selector: r.selector }));
           }
           log(`${stepLabel} [Tier0 free] ✓ ${action.type} ${action.name || action.url || ""}`);
+          // Read results (and any saveAs) go into workflow state —
+          // previously Tier-0 read data was returned and dropped, so
+          // later {{state.key}} references resolved to nothing.
+          if (action.type === "read" && r.data != null) {
+            extracted.push(r.data);
+            log(saveToWorkflowState(wfState, action, r.data).logLine);
+          } else if (action.saveAs) {
+            log(saveToWorkflowState(wfState, action,
+              action.type === "type" ? action.value : (r.data ?? "")).logLine);
+          }
           recorded.push(action);
           return r;
         } catch (e) {
@@ -796,8 +871,8 @@ export async function runAgent({
         const data = typeof result?.data === "string" ? result.data
           : JSON.stringify(result?.data ?? result, null, 2);
         extracted.push(data);
-        if (action.saveAs) { wfState.extracted[action.saveAs] = data; wfState.selected[action.saveAs] = data; }
         log(`  Extracted: ${String(data).slice(0, 300)}`);
+        log(saveToWorkflowState(wfState, action, data).logLine);
         recorded.push(action);
         return { ok: true, data };
       }
@@ -814,8 +889,8 @@ export async function runAgent({
             `Reply ONLY JSON {"answer":"...","output":"..."}`,
         }));
         extracted.push(reply);
-        if (action.saveAs) wfState.extracted[action.saveAs] = reply;
         log(`  Decision: ${String(reply).slice(0, 300)}`);
+        if (action.saveAs) log(saveToWorkflowState(wfState, action, reply).logLine);
         recorded.push(action);
         return { ok: true, data: reply };
       }
@@ -876,14 +951,22 @@ export async function runAgent({
             }
             log(`${stepLabel} [Verify] attempt ${attempt + 1} execution failed: ${e.message}`);
           }
-          await sleep(700);
-          const probe = await executor.probe(verify, action).catch(() => ({}));
-          if (result?.data != null) probe.data = result.data;
-          if (action.type === "vpn_connect") probe.vpnConnected = !lastError;
+          // Poll the verification condition (up to 700ms) instead
+          // of sleeping 700ms after every action: pass as soon as
+          // the DOM proves it, fail with the last probe as evidence.
+          let probe = {};
+          const deadline = Date.now() + (lastError ? 0 : 700);
+          for (;;) {
+            probe = await executor.probe(verify, action).catch(() => ({}));
+            if (result?.data != null) probe.data = result.data;
+            if (action.type === "vpn_connect") probe.vpnConnected = !lastError;
+            verdict = lastError
+              ? { passed: false, evidence: `execution error: ${lastError.message}` }
+              : evaluateVerification(verify, probe, before);
+            if (verdict.passed || Date.now() >= deadline) break;
+            await sleep(100);
+          }
           wfState.currentUrl = probe.url || wfState.currentUrl;
-          verdict = lastError
-            ? { passed: false, evidence: `execution error: ${lastError.message}` }
-            : evaluateVerification(verify, probe, before);
           log(`${stepLabel} [Verify ${verdict.passed ? "✓ PASS" : "✗ FAIL"}] ${action.type}: ${verdict.evidence}`);
           if (verdict.passed) break;
           // Inspect page state before recovery (deterministic, no AI).
@@ -891,7 +974,7 @@ export async function runAgent({
           log(`${stepLabel} [Verify] page state: url=${st.url} title="${st.title}" text="${st.text.slice(0, 160)}"`);
           if (attempt < 2) {
             log(`${stepLabel} [Verify] recovery retry ${attempt + 1}/2 (escalating execution tier where applicable)…`);
-            await sleep(1200);
+            await sleep(400);
           }
         }
         const record = { step: i + 1, type: action.type, critical: action.critical,
@@ -1083,16 +1166,36 @@ export async function runAgent({
           history.push(`Rejected invalid URL: ${plan.url}`);
           continue;
         }
+        // Reuse an existing same-origin tab; never pile up duplicates.
+        const decision = tabDecision(await tabUrls(), plan.url, {});
+        if (decision.action === "reuse" && originOf((await pageState(page)).url) !== decision.origin) {
+          await switchToTab(decision.index);
+          log(`  Reusing existing tab ${decision.index} for ${decision.origin}.`);
+        }
+        openedTabOrigins.add(originOf(plan.url));
         let navError = null;
         await page.goto(plan.url).catch((e) => { navError = e; });
-        await sleep(1500);
-        const landed = await pageState(page);
+        const landed = await waitForPageContent(originOf(plan.url));
         if (isNavigationError(navError?.message) || isNavigationError(landed.text) ||
             /^chrome-error:/i.test(landed.url)) {
           log(`  ✗ Navigation failed: ${plan.url} (${navError?.message || landed.url})`);
           history.push(`Navigation FAILED to ${plan.url}: ${navError?.message || "blocked/error page"}. That page did NOT load; do not act as if it did.`);
         } else {
           history.push(`Opened ${plan.url}`);
+        }
+        continue;
+      }
+
+      if (plan.action === "scroll") {
+        // Deterministic verified scroll (Tier-0), not an AI act guess.
+        try {
+          const r = await executor.execute(
+            { type: "scroll", direction: plan.direction, amount: plan.amount });
+          log(`  ✓ ${r.data}`);
+          history.push(`Scrolled ${plan.direction} (verified): ${r.data}. Page now shows new content below/above.`);
+        } catch (e) {
+          log(`  ✗ ${e.message}`);
+          history.push(`Scroll FAILED: ${e.message} Do not repeat the same scroll; the page may be at its end or not scrollable.`);
         }
         continue;
       }
@@ -1114,7 +1217,7 @@ export async function runAgent({
         const ok = result?.success !== false;
         log(ok ? `  ✓ ${plan.instruction}` : `  ✗ failed: ${plan.instruction}`);
         history.push(`${ok ? "Did" : "Tried but failed"}: ${plan.instruction}`);
-        await sleep(1000);
+        await waitForPageContent("", 1000);
         continue;
       }
 
@@ -1136,8 +1239,11 @@ export async function runAgent({
             ? result.data
             : JSON.stringify(result?.data ?? result, null, 2);
         extracted.push(data);
-        if (action.saveAs) { wfState.extracted[action.saveAs] = data; wfState.selected[action.saveAs] = data; }
+        // Was `action.saveAs` here — `action` does not exist in the
+        // step loop, so every step-loop extract threw ReferenceError
+        // and the value never reached workflow state.
         log(`  Extracted: ${String(data).slice(0, 300)}`);
+        log(saveToWorkflowState(wfState, plan, data).logLine);
         history.push(`Extracted (${plan.instruction}): ${String(data).slice(0, 500)}`);
         continue;
       }

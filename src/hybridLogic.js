@@ -83,6 +83,9 @@ export function normalizeAction(raw = {}) {
     onFailStep: failStep,
     failMessage: s(raw.failMessage ?? raw.fail_message),
     saveAs: s(raw.saveAs ?? raw.save_as ?? raw.key),
+    // Explicit opt-out of the duplicate-tab guard: only when the plan
+    // really needs a SECOND tab for the same origin.
+    allowDuplicate: !!(raw.allowDuplicate ?? raw.allow_duplicate ?? raw.forceNewTab),
     critical: raw.critical !== false,
     verify: normalizeVerify(raw.verify),
     maxRetries: Math.min(5, Math.max(0,
@@ -108,6 +111,7 @@ export function normalizeVerify(raw) {
     minCount: Number(raw.minCount ?? raw.min_count) || 0,
     enabled: raw.enabled == null ? null : !!raw.enabled,
     nonEmpty: !!raw.nonEmpty,
+    direction: s(raw.direction),
   };
   if (v.valueEquals != null) v.valueEquals = String(v.valueEquals);
   return Object.values(v).some((x) => x !== "" && x !== 0 && x !== null && x !== false) ? v : null;
@@ -121,7 +125,7 @@ export function defaultVerify(action) {
       return host ? { kind: "url", urlIncludes: host } : { kind: "page_loaded" };
     }
     case "type": return { kind: "input_value", selector: a.selector || "", valueEquals: a.value ?? "" };
-    case "scroll": return { kind: "scroll_changed" };
+    case "scroll": return { kind: "scroll_changed", direction: a.direction || "down" };
     case "click": case "act":
       // Clicks need a specified effect; without one we can only prove
       // the page is alive — planner prompt requires verify for
@@ -136,7 +140,29 @@ export function defaultVerify(action) {
   }
 }
 export function verifyFor(action) {
-  return normalizeVerify(action?.verify) || defaultVerify(action);
+  const v = normalizeVerify(action?.verify);
+  if (!v) return defaultVerify(action);
+  // A planner-supplied verify must not silently drop the movement
+  // check on a scroll (that is how "scrolled" used to pass unmoved).
+  if (action?.type === "scroll" && !v.kind)
+    return { ...v, kind: "scroll_changed", direction: v.direction || action.direction || "down" };
+  return v;
+}
+
+/**
+ * Did a scroll actually move? Movement = scrollY delta in the
+ * requested direction, or a change in the VISIBLE content sample
+ * (probe.visibleText — text actually in the viewport, not the page
+ * header, which never changes on scroll). Returns {moved, delta}.
+ */
+export function scrollMovement(before = {}, after = {}, direction = "down") {
+  const delta = (Number(after.scrollY) || 0) - (Number(before.scrollY) || 0);
+  const wantSign = direction === "up" ? -1 : 1;
+  const positionMoved = delta !== 0 && Math.sign(delta) === wantSign;
+  const visBefore = String(before.visibleText || "").trim();
+  const visAfter = String(after.visibleText || "").trim();
+  const contentMoved = !!visBefore && !!visAfter && visBefore !== visAfter;
+  return { moved: positionMoved || contentMoved, delta, positionMoved, contentMoved };
 }
 /**
  * Evaluate a verification against a DOM probe snapshot.
@@ -158,7 +184,10 @@ export function evaluateVerification(verify, probe = {}, before = {}) {
   if (v.minCount) add((probe.count || 0) >= v.minCount, `results count >= ${v.minCount} (actual: ${probe.count || 0})`);
   if (v.enabled != null) add((!probe.submitDisabled) === v.enabled, `submit/control enabled=${v.enabled} (actual disabled=${!!probe.submitDisabled})`);
   if (v.nonEmpty || v.kind === "non_empty") add(String(probe.data ?? text).trim().length > 0 && !/^(null|undefined|\{\}|\[\])$/i.test(String(probe.data ?? "").trim()), "extracted/read data non-empty");
-  if (v.kind === "scroll_changed") add((probe.scrollY || 0) !== (before.scrollY || 0) || text.slice(0, 200) !== String(before.text || "").slice(0, 200), `scroll position/content changed (${before.scrollY || 0} -> ${probe.scrollY || 0})`);
+  if (v.kind === "scroll_changed") {
+    const m = scrollMovement(before, probe, v.direction || "down");
+    add(m.moved, `scroll moved ${before.scrollY || 0} -> ${probe.scrollY || 0} (delta ${m.delta}${m.contentMoved ? ", visible content changed" : ""})`);
+  }
   if (v.kind === "page_alive" || v.kind === "page_loaded") add(!!probe.url && !/^chrome-error:/i.test(probe.url), `page loaded (${probe.url || "?"})`);
   if (v.kind === "vpn_connected") add(probe.vpnConnected === true, "VPN connected state verified");
   if (!checks.length) add(!!probe.url, "page present");
@@ -187,6 +216,47 @@ export function resolveStateReferences(actions, state) {
     Object.entries(a).map(([k, v]) => [k, k === "verify" && v && typeof v === "object"
       ? Object.fromEntries(Object.entries(v).map(([vk, vv]) => [vk, sub(vv)])) : sub(v)])));
 }
+/**
+ * Save an extract/read/decision result into workflow state so later
+ * steps can reference {{state.key}}. Uses action.saveAs when given;
+ * otherwise auto-keys it (lastExtract + extracted_N) instead of
+ * dropping the value — a missing saveAs used to lose the data.
+ * Returns {key, logLine} with the value truncated for the log.
+ */
+export function saveToWorkflowState(state, action, data) {
+  const value = typeof data === "string" ? data : JSON.stringify(data ?? "");
+  const auto = !action?.saveAs;
+  const key = action?.saveAs ||
+    `extracted_${Object.keys(state.extracted).filter((k) => k.startsWith("extracted_")).length + 1}`;
+  state.extracted[key] = value;
+  state.selected[key] = value;
+  state.extracted.lastExtract = value;
+  const preview = value.replace(/\s+/g, " ").trim().slice(0, 120);
+  return {
+    key,
+    logLine: `  💾 Saved to workflow state: {{state.${key}}}${auto ? " (auto-key, no saveAs in plan)" : ""} = "${preview}${value.length > 120 ? "…" : ""}" (${value.length} chars)`,
+  };
+}
+
+/**
+ * Duplicate-tab guard. Given the URLs of currently open tabs and a
+ * target URL, decide: reuse an existing same-origin tab, or open a
+ * new one. A second tab for an origin already opened in this run is
+ * refused (reuse instead) unless the action sets allowDuplicate —
+ * the planner used to emit new_tab repeatedly for the same site,
+ * resetting the page each time so scroll/progress never accumulated.
+ * Returns {action:"reuse", index, origin} | {action:"open", origin}.
+ */
+export function tabDecision(existingUrls = [], targetUrl = "",
+  { explicitNewTab = false, openedOrigins = [], allowDuplicate = false } = {}) {
+  const origin = originOf(targetUrl);
+  if (!origin || allowDuplicate) return { action: "open", origin };
+  const idx = (existingUrls || []).findIndex((u) => originOf(u) === origin);
+  if (idx >= 0 && (!explicitNewTab || openedOrigins.includes(origin)))
+    return { action: "reuse", index: idx, origin };
+  return { action: "open", origin };
+}
+
 /**
  * Final status from verification records — never from "no error".
  * records: [{step,type,verified,critical,gateStopped}]
@@ -342,6 +412,8 @@ export function buildPlanPrompt({ instruction, profile, fields, page }) {
     '{"type":"decision","question":"yes/no question","expect":"yes","onFail":{"action":"stop"},"failMessage":"why stopping"} — a GATE, see below',
     '{"type":"need_user","message":"CAPTCHA/OTP/2FA/password the user must do"}',
     '{"type":"new_tab","url":"https://..."} — open a NEW tab and switch to it; {"type":"switch_tab","amount":0} — switch to tab index',
+    "TABS: navigate reuses an existing tab for the same site automatically. Use new_tab ONLY for a different site than the current tab, or when the task explicitly needs two tabs side by side. NEVER emit new_tab twice for the same site — the router will reuse the first tab instead of opening a duplicate (set \"allowDuplicate\":true only if a second tab for the same site is genuinely required).",
+    "STATE: every read/extract/decision MUST carry \"saveAs\":\"key\"; later actions reference the value as {{state.key}} (in value/instruction/url/verify). Never re-guess a value you already extracted.",
     '{"type":"done","output":"result if asked, else empty","summary":"what was accomplished"}',
     "VERIFICATION (critical): execution is NOT completion. Every important action MUST carry a \"verify\" completion condition checked deterministically in the DOM. Examples: navigate -> {\"verify\":{\"urlIncludes\":\"wikipedia.org\"}}; search -> {\"verify\":{\"selector\":\".searchresults, .mw-search-results\",\"minCount\":1}} or textIncludes; type -> {\"verify\":{\"valueEquals\":\"exact text typed\"}}; selection/check-in -> {\"verify\":{\"textIncludes\":\"selected item name\"}}; submission/post -> {\"verify\":{\"textIncludes\":\"success text or posted content\",\"enabled\":true}} — an empty composer with a disabled submit button is FAILURE, never done. extract -> add \"saveAs\":\"key\" so later actions can reference {{state.key}} instead of guessing. If verification fails the router retries/escalates and the final status is PARTIAL/FAILED — never claim done unless the final state proves it.",
     "CONDITIONAL GATES (critical): whenever the task contains a condition — \"if X then do not proceed / stop / only continue if / verify before / retry until\" — you MUST emit a decision GATE at that point, never a plain decision. The router enforces it deterministically: if the answer does not match \"expect\", the plan stops or retries and later actions do NOT run.",

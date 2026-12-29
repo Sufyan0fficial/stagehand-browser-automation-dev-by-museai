@@ -309,3 +309,89 @@ test("Wikipedia/MDN dynamic plan simulation with mocked DOM probes", () => {
   assert.match(done.output, /Playwright — browser automation/);
   assert.match(done.output, /Document Object Model/);
 });
+
+// ---- Generic engine fixes (2026-12-29): verified scroll,
+// duplicate-tab guard, state carry-forward ----
+import { scrollMovement, tabDecision, saveToWorkflowState } from "../src/hybridLogic.js";
+import { createDeterministicExecutor } from "../src/playwrightExecutor.js";
+
+test("scrollMovement: no movement is not success, wrong direction fails", () => {
+  assert.equal(scrollMovement({ scrollY: 0, visibleText: "a" }, { scrollY: 0, visibleText: "a" }, "down").moved, false);
+  assert.equal(scrollMovement({ scrollY: 500 }, { scrollY: 0 }, "down").moved, false);
+  assert.equal(scrollMovement({ scrollY: 0 }, { scrollY: 600 }, "down").moved, true);
+  assert.equal(scrollMovement({ scrollY: 600 }, { scrollY: 0 }, "up").moved, true);
+  // Inner-container scroll: window scrollY static, visible content changed.
+  assert.equal(scrollMovement(
+    { scrollY: 0, visibleText: "intro" }, { scrollY: 0, visibleText: "later" }, "down").moved, true);
+  // Verification gate agrees: unmoved scroll FAILS.
+  const v = verifyFor({ type: "scroll", direction: "down" });
+  assert.equal(evaluateVerification(v, { scrollY: 0, visibleText: "a" }, { scrollY: 0, visibleText: "a" }).passed, false);
+  assert.equal(evaluateVerification(v, { scrollY: 600, visibleText: "b" }, { scrollY: 0, visibleText: "a" }).passed, true);
+});
+
+test("executor scroll: no movement throws with evidence, movement succeeds", async () => {
+  // Fake page: evaluate returns probe snapshots; scroll attempts do
+  // nothing (page not scrollable) -> must reject, never report ok.
+  const stuck = { evaluate: async (fn) => {
+    const src = String(fn);
+    if (src.includes("visibleText")) return { url: "https://en.wikipedia.org/wiki/X", title: "X",
+      text: "t", visibleText: "same", scrollY: 0, maxScroll: 0, viewportHeight: 800,
+      selectorExists: false, selectorVisible: false, selectorText: "", count: 0,
+      inputValue: "", submitDisabled: false };
+    return true;
+  }};
+  const logs = [];
+  const ex1 = createDeterministicExecutor({ page: stuck, log: (l) => logs.push(l) });
+  await assert.rejects(
+    ex1.execute({ type: "scroll", direction: "down", amount: 600 }),
+    /Scroll did not move: scrollY 0 -> 0/);
+  assert.ok(logs.some((l) => /before scrollY=0/.test(l)));
+
+  let y = 0;
+  const moving = { evaluate: async (fn) => {
+    const src = String(fn);
+    if (src.includes("visibleText")) return { url: "https://en.wikipedia.org/wiki/X", title: "X",
+      text: "t", visibleText: y ? "later" : "intro", scrollY: y, maxScroll: 5000,
+      viewportHeight: 800, selectorExists: false, selectorVisible: false,
+      selectorText: "", count: 0, inputValue: "", submitDisabled: false };
+    if (src.includes("scrollBy")) y += 600;
+    return true;
+  }};
+  const ex2 = createDeterministicExecutor({ page: moving, log: () => {} });
+  const r = await ex2.execute({ type: "scroll", direction: "down", amount: 600 });
+  assert.match(r.data, /0 -> 600/);
+});
+
+test("duplicate-tab guard: reuse same origin, open for new origin", () => {
+  const tabs = ["https://en.wikipedia.org/wiki/Main_Page", "about:blank"];
+  // navigate to same origin reuses the existing tab.
+  assert.deepEqual(tabDecision(tabs, "https://en.wikipedia.org/wiki/Playwright", {}),
+    { action: "reuse", index: 0, origin: "https://en.wikipedia.org" });
+  // First explicit new_tab for an origin not opened this run may open.
+  assert.equal(tabDecision(tabs, "https://en.wikipedia.org/wiki/Playwright",
+    { explicitNewTab: true, openedOrigins: [] }).action, "open");
+  // Second new_tab for an origin already opened this run reuses.
+  assert.equal(tabDecision(tabs, "https://en.wikipedia.org/wiki/Other",
+    { explicitNewTab: true, openedOrigins: ["https://en.wikipedia.org"] }).action, "reuse");
+  // Explicit allowDuplicate overrides the guard.
+  assert.equal(tabDecision(tabs, "https://en.wikipedia.org/wiki/Other",
+    { explicitNewTab: true, openedOrigins: ["https://en.wikipedia.org"], allowDuplicate: true }).action, "open");
+  // Different origin opens a new tab.
+  assert.equal(tabDecision(tabs, "https://developer.mozilla.org/", {}).action, "open");
+});
+
+test("state carry-forward: saveAs + auto-key, resolvable later, log truncated", () => {
+  const state = createWorkflowState();
+  const a = saveToWorkflowState(state, { saveAs: "city" }, "Denver");
+  assert.equal(a.key, "city");
+  assert.match(a.logLine, /\{\{state\.city\}\}/);
+  const long = "x".repeat(500);
+  const b = saveToWorkflowState(state, {}, long); // no saveAs: auto-key, not dropped
+  assert.equal(b.key, "extracted_1");
+  assert.ok(b.logLine.length < 220, "log line truncates long values");
+  const [next] = resolveStateReferences(
+    [{ type: "type", value: "Weather in {{state.city}}", verify: { textIncludes: "{{state.lastExtract}}" } }],
+    state);
+  assert.equal(next.value, "Weather in Denver");
+  assert.equal(next.verify.textIncludes, long);
+});
