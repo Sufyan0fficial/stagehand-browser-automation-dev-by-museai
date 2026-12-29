@@ -396,19 +396,19 @@ or deleted; as-is it misleads any new reader.
 
 ## Improvement plan (ordered by impact)
 
-1. **Structured state + safe interpolation** (§4) — store extracted
+1. **Structured state + safe interpolation** (§4) — **ADDRESSED 2026-12-30** (see HYBRID_ARCHITECTURE.md 'Assessment top-3 fixes'; commit referenced in git log) — store extracted
    values as parsed data (unwrap `{extraction}`), resolve
    `{{state.a.b}}` into objects, render objects into strings only via
    an explicit join/format, and hard-fail any action still containing
    an unresolved `{{...}}` before executing it. Effort: ~half day
    incl. tests. Fixes the most damaging silent-failure class.
-2. **Plan coverage check** (§5) — after planning, one cheap Gemini
+2. **Plan coverage check** (§5) — **ADDRESSED 2026-12-30** (requirements mapping + one re-plan + fail-before-execute; PARTIAL ceiling for critical:false required work) — after planning, one cheap Gemini
    call (or deterministic keyword/stage check) verifying every
    requested stage is represented; on omission, re-plan once with the
    missing stages named, else PARTIAL with the gap stated. Also reject
    done-only plans for non-trivial instructions and surface
    `critical:false` in the log. Effort: ~half day.
-3. **Close verification holes** (§8) — empty-wrapper extraction fails;
+3. **Close verification holes** (§8) — **ADDRESSED 2026-12-30** (empty-wrapper extract fails; click/act observable-effect/UNVERIFIED; SUCCESS needs >=1 verified required action; non-idempotent re-probe-only retry) — empty-wrapper extraction fails;
    click/act default verify requires at least URL/text change or an
    explicit planner verify (warn loudly when absent); SUCCESS requires
    ≥1 verified required action; non-idempotent actions get no

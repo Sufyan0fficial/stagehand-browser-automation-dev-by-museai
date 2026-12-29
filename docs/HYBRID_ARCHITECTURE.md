@@ -136,3 +136,62 @@ Tests: 52/52 agent-side (scroll no-movement failure + movement
 success with fake page, duplicate-tab guard, state carry-forward).
 Not live-verified agent-side (no Chrome/Gemini key here); the user's
 Wikipedia scroll run is the proof.
+
+## Assessment top-3 fixes (2026-12-30)
+
+From `docs/TECHNICAL_ASSESSMENT_2026-12-30.md` improvement items 1–3.
+Tests 61/61 → 68/68 agent-side; not live-verified agent-side (no
+Chrome/Gemini key here) — user's neutral-site run is the proof.
+
+### 1. Structured state + safe interpolation
+- `saveToWorkflowState` stores parsed data: JSON strings parse,
+  single-field wrappers (`{extraction:…}`, `{result:…}`, …) unwrap
+  (`normalizeExtractedValue`). Values are no longer flattened to
+  JSON strings.
+- `resolveStateReferencesDetailed` resolves nested paths
+  (`{{state.location.city}}`). Interpolating a whole object/array
+  into a string is refused (no raw JSON, no `[object Object]`, no
+  invented rendering): placeholder stays and the router hard-fails
+  the action BEFORE execution, naming the key and its fields.
+  Missing keys hard-fail the same way (`findUnresolvedPlaceholders`
+  also catches missing replay variables; `substituteVariables`
+  supports `{{var.field}}` and refuses whole objects).
+
+### 2. Plan coverage check
+- Planner must return `requirements: [{requirement, steps:[n]}]`
+  mapping every requested stage to 1-based plan steps
+  (`parsePlanDetailed`, `validatePlanCoverage`).
+- Fatal coverage problems (requirement unmapped/mapped only to
+  done, unknown action type — no longer silently filtered,
+  done-only plan, missing requirements declaration): re-plan ONCE
+  with the gaps named in the prompt; still fatal => planning fails
+  BEFORE any action executes, no step-loop fallback bypass.
+- Required work covered only by `critical:false` steps: proceed
+  with a PARTIAL status ceiling; non-critical steps are logged and
+  marked in the verification report.
+- Limitation: coverage validation is structural — it proves no
+  stage was silently dropped from the declared plan, not that the
+  planner's mapping is semantically honest. Indices refer to the
+  planner's action list; `sanitizePlan` rewrites (extension-URL →
+  vpn_connect, duplicate connect-act drop) can shift later indices
+  in VPN plans.
+
+### 3. Verification holes closed
+- Empty extraction fails `non_empty`: `{"extraction":""}`,
+  whitespace, `{}`, `[]`, all-empty objects (`isEmptyValue`; 0 and
+  false are real values).
+- Click/act without planner verify: default is now
+  `observable_effect` — PASS only if URL/title/visible content/
+  element state changed vs the before-probe; otherwise UNVERIFIED
+  (recorded, plan continues, final status capped at PARTIAL, action
+  never re-executed). `page_alive` alone no longer passes a click.
+- SUCCESS requires >=1 verified required action; done-only and
+  all-non-critical plans cannot be SUCCESS; failed non-critical
+  actions and UNVERIFIED effects cap at PARTIAL.
+- Verify-retry never re-executes non-idempotent actions
+  (`isNonIdempotentAction`: all `act`; click labels matching
+  submit/post/publish/send/share/save/delete/remove/pay/buy/
+  checkout/confirm/create/upload; `type` values containing Enter).
+  Retries for those re-probe only. Idempotent actions
+  (navigate/scroll/wait/read/extract/decision/tabs/vpn_connect)
+  re-execute as before.

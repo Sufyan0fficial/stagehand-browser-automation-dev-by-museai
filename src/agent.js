@@ -27,12 +27,15 @@ import {
   withTimeout,
 } from "./agentLogic.js";
 import {
-  buildPlanPrompt, parsePlan, normalizeAction, TIER0_TYPES,
+  buildPlanPrompt, parsePlan, parsePlanDetailed, validatePlanCoverage,
+  normalizeAction, TIER0_TYPES,
   originOf, locatorKey, cachePut, cacheRecord, makeWorkflow,
   substituteVariables, createUsageTracker,
   evaluateGate, gateOutcome, isRpcClosedError, describeAction, sanitizePlan,
   buildResumeHistory, verifyFor, evaluateVerification, createWorkflowState,
-  resolveStateReferences, finalStatus, verificationReport,
+  resolveStateReferences, resolveStateReferencesDetailed,
+  findUnresolvedPlaceholders, isNonIdempotentAction,
+  finalStatus, verificationReport,
   tabDecision, saveToWorkflowState, looksLikeErrorPage,
 } from "./hybridLogic.js";
 import { connectPlaywright, createDeterministicExecutor } from "./playwrightExecutor.js";
@@ -868,13 +871,16 @@ export async function runAgent({
         const result = await withTimeout(() => withFallback("extract", (c) =>
           stagehand.extract(action.instruction, { model: { modelName: `google/${c.model}`, apiKey: c.apiKey } })),
           90000, "Stagehand extract");
-        const data = typeof result?.data === "string" ? result.data
-          : JSON.stringify(result?.data ?? result, null, 2);
+        const rawData = result?.data ?? result;
+        const data = typeof rawData === "string" ? rawData
+          : JSON.stringify(rawData, null, 2);
         extracted.push(data);
         log(`  Extracted: ${String(data).slice(0, 300)}`);
-        log(saveToWorkflowState(wfState, action, data).logLine);
+        // Save structured (saveToWorkflowState unwraps {extraction:…}
+        // and parses JSON) so {{state.key.field}} resolves later.
+        log(saveToWorkflowState(wfState, action, rawData).logLine);
         recorded.push(action);
-        return { ok: true, data };
+        return { ok: true, data: rawData };
       }
       if (action.type === "decision") {
         log(`${stepLabel} [Tier2] decision: ${action.question}`);
@@ -911,7 +917,7 @@ export async function runAgent({
     // plan stops (or retries from an earlier step, bounded) and later
     // actions NEVER run. A failed action throws with the completed
     // steps attached so the caller can resume, not restart.
-    async function runActions(actions, label) {
+    async function runActions(actions, label, { statusCeiling = null } = {}) {
       const list = (actions || []).map(normalizeAction).filter(Boolean);
       wfState.pending = list.map((a, idx) => describeAction(a, idx + 1));
       const completed = [];
@@ -920,36 +926,69 @@ export async function runAgent({
       let steps = 0;
       let i = 0;
       while (i < list.length) {
-        let action = resolveStateReferences([list[i]], wfState)[0];
+        const resolved = resolveStateReferencesDetailed([list[i]], wfState);
+        let action = resolved.actions[0];
         if (maxSteps !== 0 && steps >= maxSteps) break;
         steps += 1;
         const stepLabel = `${label} ${i + 1}:`;
+        // Hard-fail BEFORE execution on any unresolved placeholder
+        // (missing state key, whole-object interpolation, missing
+        // replay variable): a literal {{...}} must never be typed,
+        // navigated, or reported as output.
+        const unresolved = findUnresolvedPlaceholders(action);
+        if (unresolved.length) {
+          const reasons = resolved.unresolved
+            .map((u) => `${u.placeholder}: ${u.reason}`).join("; ") ||
+            `unresolved placeholder(s): ${unresolved.join(", ")}`;
+          const record = { step: i + 1, type: action.type, critical: true,
+            verified: false, evidence: `unresolved placeholder — ${reasons}` };
+          records.push(record); wfState.verifications.push(record);
+          const status = finalStatus(records, { reachedDone: false, statusCeiling });
+          const summary = `Step ${i + 1} (${action.type}) NOT executed: ${reasons}. ` +
+            `Task NOT completed — status ${status}. Later actions were not executed.`;
+          log(`⛔ ${stepLabel} ${summary}`);
+          return { done: false, status, verificationFailed: true, steps, completed, records,
+            output: "", summary };
+        }
         if (action.type === "done") {
           // Done is a claim, not proof: final status derives from
           // verification records of all preceding required actions.
-          const status = finalStatus(records, { reachedDone: true });
+          const status = finalStatus(records, { reachedDone: true, statusCeiling });
           return { done: status === "SUCCESS", status, steps, completed, records,
             output: action.output, summary: action.summary };
         }
         const verify = verifyFor(action);
         let result = null, verdict = null, lastError = null;
+        const nonIdempotent = isNonIdempotentAction(action);
+        let executedOnce = false;
+        let beforeProbe = {};
         // Verification gate with limited recovery: re-check after a
         // wait, then retry (escalating via executeRouted's Tier1
         // repair for click/type) max 2 retries. Never success
-        // without verification evidence.
+        // without verification evidence. NON-IDEMPOTENT actions
+        // (act, submit/post/send/share-like clicks, type+Enter) are
+        // executed at most ONCE: retries only re-probe, so a
+        // false-fail verification can never duplicate a submission.
         for (let attempt = 0; attempt <= 2; attempt++) {
-          const before = await executor.probe(verify, action).catch(() => ({}));
-          try {
-            result = await withRpcRetry(stepLabel, () => executeRouted(action, stepLabel));
-            lastError = null;
-          } catch (e) {
-            lastError = e;
-            if (control.stopped || isVpnConnectFailure(e) || /quota khatam|high demand/.test(e.message || "")) {
-              e.completedSteps = completed; e.failedStepLabel = describeAction(action, i + 1);
-              e.partialExecution = completed.length > 0; e.records = records;
-              throw e;
+          if (attempt === 0)
+            beforeProbe = await executor.probe(verify, action).catch(() => ({}));
+          const before = beforeProbe;
+          if (executedOnce && nonIdempotent) {
+            log(`${stepLabel} [Verify] non-idempotent ${action.type} — re-probing only, will NOT re-execute (duplicate-submit protection).`);
+          } else {
+            try {
+              result = await withRpcRetry(stepLabel, () => executeRouted(action, stepLabel));
+              lastError = null;
+            } catch (e) {
+              lastError = e;
+              if (control.stopped || isVpnConnectFailure(e) || /quota khatam|high demand/.test(e.message || "")) {
+                e.completedSteps = completed; e.failedStepLabel = describeAction(action, i + 1);
+                e.partialExecution = completed.length > 0; e.records = records;
+                throw e;
+              }
+              log(`${stepLabel} [Verify] attempt ${attempt + 1} execution failed: ${e.message}`);
             }
-            log(`${stepLabel} [Verify] attempt ${attempt + 1} execution failed: ${e.message}`);
+            executedOnce = true;
           }
           // Poll the verification condition (up to 700ms) instead
           // of sleeping 700ms after every action: pass as soon as
@@ -967,8 +1006,12 @@ export async function runAgent({
             await sleep(100);
           }
           wfState.currentUrl = probe.url || wfState.currentUrl;
-          log(`${stepLabel} [Verify ${verdict.passed ? "✓ PASS" : "✗ FAIL"}] ${action.type}: ${verdict.evidence}`);
+          log(`${stepLabel} [Verify ${verdict.passed ? "✓ PASS" : verdict.unverified ? "? UNVERIFIED" : "✗ FAIL"}] ${action.type}: ${verdict.evidence}`);
           if (verdict.passed) break;
+          // UNVERIFIED (click/act, no planner verify, no observable
+          // effect): do not retry/re-click (toggle/duplicate risk),
+          // do not stop the plan — record it and cap status PARTIAL.
+          if (verdict.unverified && !lastError) break;
           // Inspect page state before recovery (deterministic, no AI).
           const st = await pageState(page);
           log(`${stepLabel} [Verify] page state: url=${st.url} title="${st.title}" text="${st.text.slice(0, 160)}"`);
@@ -977,16 +1020,17 @@ export async function runAgent({
             // re-navigating instead of hammering the site.
             const errorPage = looksLikeErrorPage({ title: st.title, text: st.text });
             const backoffMs = errorPage ? (attempt === 0 ? 3000 : 6000) : 400;
-            log(`${stepLabel} [Verify] recovery retry ${attempt + 1}/2${errorPage ? ` — error/rate-limit page, waiting ${backoffMs / 1000}s before retry` : " (escalating execution tier where applicable)"}…`);
+            log(`${stepLabel} [Verify] recovery retry ${attempt + 1}/2${errorPage ? ` — error/rate-limit page, waiting ${backoffMs / 1000}s before retry` : nonIdempotent ? " (re-probe only — non-idempotent action will not re-execute)" : " (escalating execution tier where applicable)"}…`);
             await sleep(backoffMs);
           }
         }
         const record = { step: i + 1, type: action.type, critical: action.critical,
-          verified: !!verdict?.passed, evidence: verdict?.evidence || "" };
+          verified: !!verdict?.passed, unverified: !!verdict?.unverified,
+          evidence: verdict?.evidence || "" };
         records.push(record);
         wfState.verifications.push(record);
-        if (!verdict?.passed) {
-          const status = finalStatus(records, { reachedDone: false });
+        if (!verdict?.passed && !verdict?.unverified) {
+          const status = finalStatus(records, { reachedDone: false, statusCeiling });
           const summary = `Verification failed at step ${i + 1} (${action.type}): ${verdict?.evidence}. ` +
             `Task NOT completed — status ${status}. Later actions were not executed.`;
           log(`⛔ ${summary}`);
@@ -1023,7 +1067,7 @@ export async function runAgent({
         }
         i += 1;
       }
-      const status = finalStatus(records, { reachedDone: false });
+      const status = finalStatus(records, { reachedDone: false, statusCeiling });
       return { done: false, status, steps, completed, records, output: "",
         summary: status === "SUCCESS" ? "" : `Plan ended without verified completion (status ${status}).` };
     }
@@ -1047,14 +1091,51 @@ export async function runAgent({
       try {
         const state = await pageState(page);
         log("[Tier2] Planning once with Gemini (structured plan)…");
-        const reply = await withFallback("planner", (c) => askGemini({
-          apiKey: c.apiKey, model: c.model,
-          prompt: buildPlanPrompt({ instruction, profile, fields, page: state }),
-        }));
-        const plan = sanitizePlan(parsePlan(reply) || [], instruction);
+        // Plan-coverage check: every requested stage must be mapped
+        // to plan steps. Incomplete coverage re-plans ONCE with the
+        // gaps named; still incomplete => fail planning BEFORE any
+        // action executes (never silently SUCCESS, no step-loop
+        // fallback that would bypass the check). Required work
+        // marked critical:false proceeds only with a PARTIAL ceiling.
+        let plan = null, coverage = null, requirements = [];
+        for (let planAttempt = 0; planAttempt <= 1; planAttempt++) {
+          const reply = await withFallback("planner", (c) => askGemini({
+            apiKey: c.apiKey, model: c.model,
+            prompt: buildPlanPrompt({ instruction, profile, fields, page: state,
+              coverageFeedback: planAttempt && coverage
+                ? [...coverage.fatal, ...coverage.ceiling].join("; ") : "" }),
+          }));
+          const detailed = parsePlanDetailed(reply);
+          if (!detailed?.actions?.length) { plan = null; break; }
+          requirements = detailed.requirements;
+          plan = sanitizePlan(detailed.actions, instruction);
+          coverage = validatePlanCoverage({
+            actions: plan, requirements, unknownTypes: detailed.unknownTypes });
+          if (coverage.nonCriticalSteps.length)
+            log(`[Coverage] ⚠ Non-critical step(s) in plan: ${coverage.nonCriticalSteps.join(", ")} (critical:false — surfaced, not hidden).`);
+          if (!coverage.fatal.length && !coverage.ceiling.length) {
+            log(`[Coverage ✓] ${requirements.length} requirement(s) mapped to plan steps: ` +
+              requirements.map((r) => `"${r.requirement}" → step(s) ${r.steps.join(",")}`).join("; "));
+            break;
+          }
+          log(`[Coverage ✗] Plan coverage incomplete: ${[...coverage.fatal, ...coverage.ceiling].join("; ")}`);
+          if (planAttempt === 0)
+            log("[Coverage] Re-planning once with the missing requirement(s) named…");
+        }
+        if (plan?.length && coverage?.fatal.length) {
+          const summary = `Planning failed coverage check after one re-plan: ${coverage.fatal.join("; ")}. ` +
+            `No actions were executed — a plan that omits a requested stage must not run as if complete.`;
+          log(`⛔ ${summary}`);
+          log(usage.summary());
+          return { status: "FAILED", steps: 0, usage: usage.usage, state: wfState,
+            verifications: [], output: extracted.join("\n"), summary };
+        }
         if (plan?.length) {
+          const statusCeiling = coverage?.ceiling.length ? "PARTIAL" : null;
+          if (statusCeiling)
+            log(`[Coverage] Proceeding with PARTIAL ceiling: ${coverage.ceiling.join("; ")}`);
           log(`Plan: ${plan.length} actions (${plan.map((a) => a.type).join(", ")})`);
-          const r = await runActions(plan, "Plan");
+          const r = await runActions(plan, "Plan", { statusCeiling });
           log(usage.summary());
           if (r.gateStopped) {
             // Gate said stop: task is intentionally NOT continued, no
@@ -1067,7 +1148,10 @@ export async function runAgent({
             };
           }
           log(`Verification report:\n${verificationReport(r.records)}`);
-          const status = r.status || finalStatus(r.records, { reachedDone: r.done });
+          if (coverage?.nonCriticalSteps.length)
+            log(`[Coverage] Note: step(s) ${coverage.nonCriticalSteps.join(", ")} were marked critical:false by the planner.`);
+          const status = r.status || finalStatus(r.records,
+            { reachedDone: r.done, statusCeiling: coverage?.ceiling.length ? "PARTIAL" : null });
           // Record a reusable workflow ONLY on verified SUCCESS.
           const wf = status === "SUCCESS" && recorded.length
             ? makeWorkflow({ instruction, actions: recorded }) : null;
@@ -1238,16 +1322,17 @@ export async function runAgent({
           history.push(`Extract FAILED/timed out: ${plan.instruction} (${e.message})`);
           continue;
         }
+        const rawData = result?.data ?? result;
         const data =
-          typeof result?.data === "string"
-            ? result.data
-            : JSON.stringify(result?.data ?? result, null, 2);
+          typeof rawData === "string"
+            ? rawData
+            : JSON.stringify(rawData, null, 2);
         extracted.push(data);
         // Was `action.saveAs` here — `action` does not exist in the
         // step loop, so every step-loop extract threw ReferenceError
         // and the value never reached workflow state.
         log(`  Extracted: ${String(data).slice(0, 300)}`);
-        log(saveToWorkflowState(wfState, plan, data).logLine);
+        log(saveToWorkflowState(wfState, plan, rawData).logLine);
         history.push(`Extracted (${plan.instruction}): ${String(data).slice(0, 500)}`);
         continue;
       }

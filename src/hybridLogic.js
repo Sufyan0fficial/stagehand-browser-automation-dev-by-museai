@@ -127,10 +127,12 @@ export function defaultVerify(action) {
     case "type": return { kind: "input_value", selector: a.selector || "", valueEquals: a.value ?? "" };
     case "scroll": return { kind: "scroll_changed", direction: a.direction || "down" };
     case "click": case "act":
-      // Clicks need a specified effect; without one we can only prove
-      // the page is alive — planner prompt requires verify for
-      // important clicks/submissions, and done-gate checks final state.
-      return a.verify || { kind: "page_alive" };
+      // Clicks need a specified effect. Without a planner verify we
+      // require an OBSERVABLE effect (URL/title/visible-content/
+      // element-state change vs the before-probe); page_alive alone
+      // was a false-PASS hole (assessment 2026-12-30 §8). No effect
+      // observed => UNVERIFIED, final status capped at PARTIAL.
+      return a.verify || { kind: "observable_effect" };
     case "extract": case "read": return { kind: "non_empty", nonEmpty: true };
     case "decision": return { kind: "non_empty", nonEmpty: true };
     case "vpn_connect": return { kind: "vpn_connected" };
@@ -219,6 +221,48 @@ export function looksLikeErrorPage(probe = {}) {
 }
 
 /**
+ * Normalize an extracted/read/decision value into structured data:
+ * JSON strings are parsed, single-field wrappers ({extraction: X},
+ * {result: X}, {output: X}, {data: X}, {value: X}) are unwrapped
+ * recursively. Plain text stays text. This is what lets
+ * {{state.location.city}} work instead of walking into a JSON string
+ * (assessment 2026-12-30 §4).
+ */
+export function normalizeExtractedValue(data) {
+  let v = data;
+  for (let depth = 0; depth < 5; depth++) {
+    if (typeof v === "string") {
+      const t = v.trim();
+      if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) {
+        try { v = JSON.parse(t); continue; } catch { return v; }
+      }
+      return v;
+    }
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const keys = Object.keys(v);
+      if (keys.length === 1 && ["extraction", "result", "output", "data", "value"].includes(keys[0])) {
+        v = v[keys[0]];
+        continue;
+      }
+    }
+    return v;
+  }
+  return v;
+}
+/** Empty = nothing usable extracted. 0 and false are real values. */
+export function isEmptyValue(data) {
+  const v = normalizeExtractedValue(data);
+  if (v == null) return true;
+  if (typeof v === "string") return v.trim().length === 0;
+  if (Array.isArray(v)) return v.length === 0 || v.every(isEmptyValue);
+  if (typeof v === "object") {
+    const vals = Object.values(v);
+    return vals.length === 0 || vals.every(isEmptyValue);
+  }
+  return false; // number (incl. 0), boolean (incl. false)
+}
+
+/**
  * Evaluate a verification against a DOM probe snapshot.
  * probe: {url,title,text,scrollY,selectorExists,selectorVisible,
  * selectorText,inputValue,count,submitDisabled,data}
@@ -241,7 +285,27 @@ export function evaluateVerification(verify, probe = {}, before = {}) {
   if (v.valueEquals != null && v.valueEquals !== "") add(String(probe.inputValue ?? "") === String(v.valueEquals), `input value equals expected (actual: "${String(probe.inputValue ?? "").slice(0, 60)}")`);
   if (v.minCount) add((probe.count || 0) >= v.minCount, `results count >= ${v.minCount} (actual: ${probe.count || 0})`);
   if (v.enabled != null) add((!probe.submitDisabled) === v.enabled, `submit/control enabled=${v.enabled} (actual disabled=${!!probe.submitDisabled})`);
-  if (v.nonEmpty || v.kind === "non_empty") add(String(probe.data ?? text).trim().length > 0 && !/^(null|undefined|\{\}|\[\])$/i.test(String(probe.data ?? "").trim()), "extracted/read data non-empty");
+  if (v.nonEmpty || v.kind === "non_empty")
+    add(!isEmptyValue(probe.data != null ? probe.data : text),
+      "extracted/read data non-empty (empty wrappers like {\"extraction\":\"\"} fail)");
+  if (v.kind === "observable_effect") {
+    // Click/act with no planner verify: PASS only on a real change
+    // vs the before-probe. No change => UNVERIFIED (not a hard fail:
+    // the click may have worked invisibly, but it is not proven, so
+    // the run is capped at PARTIAL and the action is NOT re-executed).
+    const fields = ["url", "title", "visibleText", "text", "selectorText",
+      "inputValue", "submitDisabled", "count", "selectorExists", "selectorVisible"];
+    const changed = fields.filter((f) =>
+      before[f] !== undefined && String(before[f] ?? "") !== String(probe[f] ?? ""));
+    if (!Object.keys(before).length)
+      checks.push({ ok: false, unverified: true,
+        label: "observable effect UNVERIFIED (no before-snapshot to compare)" });
+    else if (changed.length)
+      add(true, `observable effect: ${changed.join(", ")} changed`);
+    else
+      checks.push({ ok: false, unverified: true,
+        label: "observable effect UNVERIFIED (no URL/title/content/element-state change after click/act; planner supplied no verify)" });
+  }
   if (v.kind === "scroll_changed") {
     const m = scrollMovement(before, probe, v.direction || "down");
     add(m.moved, `scroll moved ${before.scrollY || 0} -> ${probe.scrollY || 0} (delta ${m.delta}${m.contentMoved ? ", visible content changed" : ""})`);
@@ -249,15 +313,32 @@ export function evaluateVerification(verify, probe = {}, before = {}) {
   if (v.kind === "page_alive" || v.kind === "page_loaded") add(!!probe.url && !/^chrome-error:/i.test(probe.url), `page loaded (${probe.url || "?"})`);
   if (v.kind === "vpn_connected") add(probe.vpnConnected === true, "VPN connected state verified");
   if (!checks.length) add(!!probe.url, "page present");
-  return { passed: checks.every((c) => c.ok), evidence: checks.map((c) => `${c.ok ? "✓" : "✗"} ${c.label}`).join("; ") };
+  return {
+    passed: checks.every((c) => c.ok),
+    // UNVERIFIED = executed but effect unproven; caps status at
+    // PARTIAL, never triggers re-execution of the action.
+    unverified: checks.some((c) => c.unverified),
+    evidence: checks.map((c) => `${c.ok ? "✓" : c.unverified ? "?" : "✗"} ${c.label}`).join("; "),
+  };
 }
 // ---- Shared workflow state ----
 export function createWorkflowState() {
   return { extracted: {}, selected: {}, currentUrl: "", currentTab: 0,
     completed: [], pending: [], verifications: [] };
 }
-/** Resolve {{state.xxx}} / {{extracted.xxx}} from workflow state. */
-export function resolveStateReferences(actions, state) {
+/**
+ * Resolve {{state.xxx}} / {{extracted.xxx}} from workflow state,
+ * including nested paths into structured values
+ * ({{state.location.city}}). Scalars render as text. A whole
+ * object/array interpolated into a string is NOT rendered (raw JSON
+ * in a search query and "[object Object]" were the assessment §4
+ * bug; there is no generic sensible rendering, so we refuse loudly):
+ * the placeholder is left in place and reported in `unresolved`, and
+ * the router hard-fails the action before execution. Same for a
+ * missing key. Returns {actions, unresolved:[{placeholder,reason}]}.
+ */
+export function resolveStateReferencesDetailed(actions, state) {
+  const unresolved = [];
   const lookup = (path) => {
     const parts = path.split(".");
     let cur = parts[0] === "state" ? { ...state, ...state.extracted } :
@@ -268,11 +349,37 @@ export function resolveStateReferences(actions, state) {
   const sub = (v) => typeof v === "string"
     ? v.replace(/\{\{(state|extracted)\.([\w.]+)\}\}/g, (m, root, rest) => {
         const val = lookup(`${root}.${rest}`);
-        return val == null ? m : String(val);
+        if (val == null) {
+          unresolved.push({ placeholder: m, reason: `no value saved for ${root}.${rest}` });
+          return m;
+        }
+        if (typeof val === "object") {
+          unresolved.push({ placeholder: m,
+            reason: `${root}.${rest} is a structured ${Array.isArray(val) ? "array" : "object"} ` +
+              `(fields: ${Object.keys(val).join(", ") || "none"}) — reference a field like {{${root}.${rest}.field}} instead of inserting the whole object` });
+          return m;
+        }
+        return String(val);
       }) : v;
-  return (actions || []).map((a) => Object.fromEntries(
+  const resolved = (actions || []).map((a) => Object.fromEntries(
     Object.entries(a).map(([k, v]) => [k, k === "verify" && v && typeof v === "object"
       ? Object.fromEntries(Object.entries(v).map(([vk, vv]) => [vk, sub(vv)])) : sub(v)])));
+  return { actions: resolved, unresolved };
+}
+/** Back-compat wrapper returning only the resolved actions. */
+export function resolveStateReferences(actions, state) {
+  return resolveStateReferencesDetailed(actions, state).actions;
+}
+/** Any {{...}} still present in an action about to execute. */
+export function findUnresolvedPlaceholders(action) {
+  const found = [];
+  const scan = (v) => {
+    if (typeof v === "string")
+      for (const m of v.matchAll(/\{\{[^}]+\}\}/g)) found.push(m[0]);
+    else if (v && typeof v === "object") Object.values(v).forEach(scan);
+  };
+  scan(action);
+  return [...new Set(found)];
 }
 /**
  * Save an extract/read/decision result into workflow state so later
@@ -282,17 +389,20 @@ export function resolveStateReferences(actions, state) {
  * Returns {key, logLine} with the value truncated for the log.
  */
 export function saveToWorkflowState(state, action, data) {
-  const value = typeof data === "string" ? data : JSON.stringify(data ?? "");
+  // Structured storage: JSON objects/arrays stay objects (nested
+  // {{state.key.field}} must work), {extraction:...} wrappers unwrap.
+  const value = normalizeExtractedValue(data ?? "");
   const auto = !action?.saveAs;
   const key = action?.saveAs ||
     `extracted_${Object.keys(state.extracted).filter((k) => k.startsWith("extracted_")).length + 1}`;
   state.extracted[key] = value;
   state.selected[key] = value;
   state.extracted.lastExtract = value;
-  const preview = value.replace(/\s+/g, " ").trim().slice(0, 120);
+  const previewSrc = typeof value === "string" ? value : JSON.stringify(value);
+  const preview = previewSrc.replace(/\s+/g, " ").trim().slice(0, 120);
   return {
     key,
-    logLine: `  💾 Saved to workflow state: {{state.${key}}}${auto ? " (auto-key, no saveAs in plan)" : ""} = "${preview}${value.length > 120 ? "…" : ""}" (${value.length} chars)`,
+    logLine: `  💾 Saved to workflow state: {{state.${key}}}${auto ? " (auto-key, no saveAs in plan)" : ""} = "${preview}${previewSrc.length > 120 ? "…" : ""}" (${previewSrc.length} chars)`,
   };
 }
 
@@ -319,19 +429,52 @@ export function tabDecision(existingUrls = [], targetUrl = "",
  * Final status from verification records — never from "no error".
  * records: [{step,type,verified,critical,gateStopped}]
  */
-export function finalStatus(records = [], { gateStopped = false, reachedDone = false } = {}) {
+export function finalStatus(records = [],
+  { gateStopped = false, reachedDone = false, statusCeiling = null } = {}) {
   if (gateStopped) return "FAILED";
   const required = records.filter((r) => r.critical !== false && r.type !== "done");
   const failed = required.filter((r) => !r.verified);
-  if (reachedDone && required.length && !failed.length) return "SUCCESS";
-  if (!failed.length && reachedDone) return "SUCCESS";
   const passed = required.filter((r) => r.verified).length;
-  if (passed > 0 && (failed.length || !reachedDone)) return "PARTIAL";
-  return "FAILED";
+  // SUCCESS requires >=1 verified REQUIRED action (done-only plans and
+  // all-non-critical plans used to score SUCCESS — assessment §8),
+  // no required failure, no UNVERIFIED effect, and no failed
+  // non-critical action silently ignored.
+  const unverified = records.some((r) => r.unverified);
+  const nonCriticalFailed = records.some((r) => r.critical === false && !r.verified);
+  let status;
+  if (reachedDone && passed > 0 && !failed.length && !unverified && !nonCriticalFailed)
+    status = "SUCCESS";
+  else if (passed > 0) status = "PARTIAL";
+  else status = "FAILED";
+  if (status === "SUCCESS" && statusCeiling === "PARTIAL") status = "PARTIAL";
+  return status;
 }
 export function verificationReport(records = []) {
   return (records || []).map((r) =>
-    `Step ${r.step} ${r.type}: ${r.verified ? "VERIFIED" : "NOT VERIFIED"} — ${r.evidence || ""}`).join("\n");
+    `Step ${r.step} ${r.type}${r.critical === false ? " (non-critical)" : ""}: ` +
+    `${r.verified ? "VERIFIED" : r.unverified ? "UNVERIFIED" : "NOT VERIFIED"} — ${r.evidence || ""}`).join("\n");
+}
+
+/**
+ * Non-idempotent actions must never be re-executed by the verify
+ * retry loop (a false-fail probe could duplicate a submit/post/send).
+ * Classification (generic, by type + label/instruction + verify):
+ * - act: always (unknown UI action, may submit anything)
+ * - click: label/instruction matches submit/post/publish/send/share/
+ *   save/delete/remove/pay/buy/checkout/confirm/create/upload
+ * - type: value contains a newline (Enter submits) — plain typing is
+ *   idempotent (re-fill same value)
+ * - everything else (navigate/scroll/wait/read/extract/decision/
+ *   tabs/vpn_connect): idempotent, retry may re-execute.
+ * For non-idempotent actions the retry loop re-probes only.
+ */
+export function isNonIdempotentAction(action = {}) {
+  if (action.type === "act") return true;
+  if (action.type === "click")
+    return /\b(submit|post|publish|send|share|save|delete|remove|pay|buy|checkout|confirm|create|upload)\b/i
+      .test(`${action.name || ""} ${action.instruction || ""}`);
+  if (action.type === "type") return /[\r\n]/.test(String(action.value || ""));
+  return false;
 }
 
 const normText = (v) => String(v ?? "").toLowerCase().replace(/\s+/g, " ").trim()
@@ -439,6 +582,17 @@ export function buildResumeHistory(completed, failedLabel, errorMessage) {
 
 /** Parse planner-once reply: {"actions":[...]} or a bare array. */
 export function parsePlan(text) {
+  const detailed = parsePlanDetailed(text);
+  return detailed?.actions?.length ? detailed.actions : null;
+}
+/**
+ * Detailed parse: also returns the planner's requirements coverage
+ * declaration and any UNKNOWN action types (previously silently
+ * filtered by parsePlan — an omitted stage could still score
+ * SUCCESS, assessment §5). requirements: [{requirement, steps:[n]}]
+ * with 1-based step numbers into actions.
+ */
+export function parsePlanDetailed(text) {
   if (!text) return null;
   const match = String(text).match(/\{[\s\S]*\}|\[[\s\S]*\]/);
   if (!match) return null;
@@ -446,18 +600,70 @@ export function parsePlan(text) {
   try { obj = JSON.parse(match[0]); } catch { return null; }
   const list = Array.isArray(obj) ? obj : obj.actions;
   if (!Array.isArray(list) || !list.length) return null;
-  const actions = list.map(normalizeAction).filter(Boolean);
-  return actions.length ? actions : null;
+  const actions = [];
+  const unknownTypes = [];
+  for (const raw of list) {
+    const a = normalizeAction(raw);
+    if (a) actions.push(a);
+    else unknownTypes.push(String(raw?.type || raw?.action || "(missing type)"));
+  }
+  const requirements = (Array.isArray(obj) ? [] : obj.requirements || [])
+    .filter((r) => r && typeof r === "object")
+    .map((r) => ({
+      requirement: String(r.requirement || r.text || r.description || "").trim(),
+      steps: (Array.isArray(r.steps) ? r.steps : [r.step])
+        .map((n) => Math.floor(Number(n))).filter((n) => Number.isFinite(n)),
+    }));
+  return { actions, requirements, unknownTypes };
 }
 
-export function buildPlanPrompt({ instruction, profile, fields, page }) {
+/**
+ * Deterministic plan-coverage validation. The planner declares which
+ * plan steps cover each requirement of the instruction; we validate
+ * the declaration structurally (every requirement mapped to >=1 valid
+ * executable step, no unknown action types, not done-only). This
+ * cannot prove the planner's mapping is semantically honest — it
+ * proves no requested stage was silently dropped from the plan.
+ * Returns {ok, fatal:[], ceiling:[], nonCriticalSteps:[]}: fatal =
+ * re-plan once, then fail planning before executing anything;
+ * ceiling = proceed but final status capped at PARTIAL (required
+ * work marked critical:false).
+ */
+export function validatePlanCoverage({ actions = [], requirements = [], unknownTypes = [] } = {}) {
+  const fatal = [];
+  const ceiling = [];
+  const executable = actions.filter((a) => a.type !== "done");
+  if (!executable.length)
+    fatal.push("plan has zero executable actions (done-only plan rejected)");
+  for (const t of unknownTypes)
+    fatal.push(`unknown action type "${t}" was dropped by the parser — the stage it represented is not in the plan`);
+  if (!requirements.length)
+    fatal.push("planner returned no requirements coverage declaration — cannot prove every requested stage is in the plan");
+  const nonCriticalSteps = actions
+    .map((a, i) => (a.critical === false ? i + 1 : 0)).filter(Boolean);
+  for (const req of requirements) {
+    if (!req.requirement) { fatal.push("a requirement entry has no text"); continue; }
+    const valid = req.steps.filter((n) => n >= 1 && n <= actions.length &&
+      actions[n - 1].type !== "done");
+    if (!valid.length) {
+      fatal.push(`requirement not covered by any executable plan step: "${req.requirement}"`);
+      continue;
+    }
+    if (valid.every((n) => actions[n - 1].critical === false))
+      ceiling.push(`requirement "${req.requirement}" is covered only by non-critical step(s) ${valid.join(", ")} — required work must not be critical:false`);
+  }
+  return { ok: !fatal.length && !ceiling.length, fatal, ceiling, nonCriticalSteps };
+}
+
+export function buildPlanPrompt({ instruction, profile, fields, page, coverageFeedback = "" }) {
   const context = [
     fields?.location ? `Profile location: ${fields.location}` : "",
     fields?.note ? `Profile note: ${fields.note}` : "",
   ].filter(Boolean).join("\n");
   return [
     "You are the planner for a hybrid browser-automation system.",
-    "Convert the task into a structured plan ONCE. Reply ONLY JSON: {\"actions\":[...]}",
+    "Convert the task into a structured plan ONCE. Reply ONLY JSON: {\"requirements\":[{\"requirement\":\"one requested stage, in your own words\",\"steps\":[1]}],\"actions\":[...]}",
+    "COVERAGE (critical): first split the task into EVERY requested stage/requirement, list each in \"requirements\", and map each to the 1-based numbers of the actions that accomplish it. Every requirement MUST map to at least one executable action (not done). If a stage cannot be done, still list it and map it to a need_user/decision action explaining why — never silently omit a stage. Only use the action types listed below; unknown types are rejected. Do NOT mark required work \"critical\":false — that caps the run at PARTIAL.",
     "Prefer deterministic actions (no AI needed at run time):",
     '{"type":"navigate","url":"https://..."}',
     '{"type":"click","role":"button","name":"exact visible label"} or {"type":"click","selector":"css"}',
@@ -471,7 +677,8 @@ export function buildPlanPrompt({ instruction, profile, fields, page }) {
     '{"type":"need_user","message":"CAPTCHA/OTP/2FA/password the user must do"}',
     '{"type":"new_tab","url":"https://..."} — open a NEW tab and switch to it; {"type":"switch_tab","amount":0} — switch to tab index',
     "TABS: navigate reuses an existing tab for the same site automatically. Use new_tab ONLY for a different site than the current tab, or when the task explicitly needs two tabs side by side. NEVER emit new_tab twice for the same site — the router will reuse the first tab instead of opening a duplicate (set \"allowDuplicate\":true only if a second tab for the same site is genuinely required).",
-    "STATE: every read/extract/decision MUST carry \"saveAs\":\"key\"; later actions reference the value as {{state.key}} (in value/instruction/url/verify). Never re-guess a value you already extracted.",
+    "STATE: every read/extract/decision MUST carry \"saveAs\":\"key\"; later actions reference the value as {{state.key}} (in value/instruction/url/verify). Extracted data is stored structured: if an extract returns fields (e.g. city/region/country), reference individual fields as {{state.key.city}} — NEVER interpolate the whole object {{state.key}} into a URL/query/text, that action will hard-fail before execution. Never re-guess a value you already extracted.",
+    coverageFeedback ? `COVERAGE FEEDBACK — your previous plan was rejected: ${coverageFeedback} Fix exactly these problems and return the complete corrected plan with full requirements coverage.` : "",
     '{"type":"done","output":"result if asked, else empty","summary":"what was accomplished"}',
     "VERIFICATION (critical): execution is NOT completion. Every important action MUST carry a \"verify\" completion condition checked deterministically in the DOM. Examples: navigate -> {\"verify\":{\"urlIncludes\":\"wikipedia.org\"}}; For urlIncludes copy a stable substring VERBATIM from the actual target URL in the task — never invent a canonicalized variant (no added underscores, spaces or re-encoding); prefer the hostname or a short path fragment exactly as given; search -> {\"verify\":{\"selector\":\".searchresults, .mw-search-results\",\"minCount\":1}} or textIncludes; type -> {\"verify\":{\"valueEquals\":\"exact text typed\"}}; selection/check-in -> {\"verify\":{\"textIncludes\":\"selected item name\"}}; submission/post -> {\"verify\":{\"textIncludes\":\"success text or posted content\",\"enabled\":true}} — an empty composer with a disabled submit button is FAILURE, never done. extract -> add \"saveAs\":\"key\" so later actions can reference {{state.key}} instead of guessing. If verification fails the router retries/escalates and the final status is PARTIAL/FAILED — never claim done unless the final state proves it.",
     "CONDITIONAL GATES (critical): whenever the task contains a condition — \"if X then do not proceed / stop / only continue if / verify before / retry until\" — you MUST emit a decision GATE at that point, never a plain decision. The router enforces it deterministically: if the answer does not match \"expect\", the plan stops or retries and later actions do NOT run.",
@@ -587,10 +794,21 @@ export function makeWorkflow({ instruction, actions, now = Date.now() }) {
     createdAt: now, updatedAt: now, replays: 0,
   };
 }
-/** Replace {{var}} placeholders in action string fields. */
+/**
+ * Replace {{var}} / {{var.field}} placeholders in action string
+ * fields. Scalars render as text; a whole object/array or a missing
+ * variable leaves the placeholder in place (never "[object Object]",
+ * never raw JSON) so the router's unresolved-placeholder check
+ * hard-fails the action before execution with the key named.
+ */
 export function substituteVariables(actions, variables = {}) {
   const sub = (v) => typeof v === "string"
-    ? v.replace(/\{\{(\w+)\}\}/g, (m, k) => variables[k] ?? m) : v;
+    ? v.replace(/\{\{([\w.]+)\}\}/g, (m, path) => {
+        if (path.startsWith("state.") || path.startsWith("extracted.")) return m;
+        let cur = variables;
+        for (const part of path.split(".")) cur = cur?.[part];
+        return cur == null || typeof cur === "object" ? m : String(cur);
+      }) : v;
   return (actions || []).map((a) => Object.fromEntries(
     Object.entries(a).map(([k, v]) => [k, k === "verify" && v && typeof v === "object"
       ? Object.fromEntries(Object.entries(v).map(([vk, vv]) => [vk, sub(vv)])) : sub(v)])));
@@ -600,7 +818,8 @@ export function workflowVariables(actions) {
   for (const a of actions || [])
     for (const v of Object.values(a))
       if (typeof v === "string")
-        for (const m of v.matchAll(/\{\{(\w+)\}\}/g)) vars.add(m[1]);
+        for (const m of v.matchAll(/\{\{(\w+)(?:\.[\w.]+)?\}\}/g))
+          if (m[1] !== "state" && m[1] !== "extracted") vars.add(m[1]);
   return [...vars];
 }
 
