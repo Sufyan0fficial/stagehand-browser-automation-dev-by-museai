@@ -115,6 +115,15 @@ triggering, duplicate tabs, values not carried forward, idle waits):
   logs before/after, and FAILS with evidence (incl. already-at-edge /
   no-scrollable-height) if nothing moved. Step-loop planner also got
   a deterministic `scroll` action instead of AI `act` guesses.
+  Follow-up (2026-12-30 live false-negative): a planner-supplied
+  search verify ({selector, minCount}) attached to a scroll step was
+  ANDed into scroll verification, failing a scroll that moved
+  0 -> 968 because "results count >= 1 (actual: 0)". Fix: `verifyFor`
+  strips results-count conditions from scroll actions (recording them
+  as ignored in the evidence) and `evaluateVerification` ignores
+  `minCount` for kind `scroll_changed`; results-count checks remain
+  fully in force for search/extract actions. A lone selector on a
+  scroll (scroll-until-visible) is retained.
 - Duplicate tabs: `new_tab` always opened a fresh tab, so repeated
   planner new_tab actions for one site reset the page each time.
   Fix: `tabDecision` guard — navigate reuses an existing same-origin

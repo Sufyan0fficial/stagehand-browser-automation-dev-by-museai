@@ -143,11 +143,35 @@ export function defaultVerify(action) {
 }
 export function verifyFor(action) {
   const v = normalizeVerify(action?.verify);
+  if (action?.type === "scroll") {
+    // A scroll is verified by MOVEMENT (position/content change),
+    // never by search-results conditions. The planner sometimes
+    // attaches a search verify ({selector, minCount}) to a scroll
+    // step; evaluateVerification ANDs every field present, so a
+    // scroll that moved 0 -> 968 with visible content changed was
+    // failed by "results count >= 1 (actual: 0)" on a page with no
+    // results collection (live false-negative, 2026-12-30). Strip
+    // results-count conditions from scroll verifies and record them
+    // as ignored so the evidence log says so explicitly. The
+    // selector is stripped only when it arrived as part of that
+    // search-results pattern (with minCount); a lone selector on a
+    // scroll (scroll-until-visible) is kept. Results-count checks
+    // stay fully in force for search/extract actions.
+    const base = v ? { ...v } : {};
+    const ignored = [];
+    if (base.minCount) {
+      ignored.push(`results count >= ${base.minCount}`);
+      base.minCount = 0;
+      if (base.selector) {
+        ignored.push(`results selector "${base.selector}"`);
+        base.selector = "";
+      }
+    }
+    return { ...base, kind: "scroll_changed",
+      direction: base.direction || action.direction || "down",
+      ...(ignored.length ? { ignoredConditions: ignored } : {}) };
+  }
   if (!v) return defaultVerify(action);
-  // A planner-supplied verify must not silently drop the movement
-  // check on a scroll (that is how "scrolled" used to pass unmoved).
-  if (action?.type === "scroll" && !v.kind)
-    return { ...v, kind: "scroll_changed", direction: v.direction || action.direction || "down" };
   return v;
 }
 
@@ -283,7 +307,19 @@ export function evaluateVerification(verify, probe = {}, before = {}) {
   if (v.selector) add(probe.selectorExists && probe.selectorVisible !== false, `selector ${v.selector} exists+visible`);
   if (v.selectorTextIncludes) add(String(probe.selectorText || "").toLowerCase().includes(v.selectorTextIncludes.toLowerCase()), `selected item displayed: "${v.selectorTextIncludes}" (actual: "${String(probe.selectorText || "").slice(0, 80)}")`);
   if (v.valueEquals != null && v.valueEquals !== "") add(String(probe.inputValue ?? "") === String(v.valueEquals), `input value equals expected (actual: "${String(probe.inputValue ?? "").slice(0, 60)}")`);
-  if (v.minCount) add((probe.count || 0) >= v.minCount, `results count >= ${v.minCount} (actual: ${probe.count || 0})`);
+  // Results-count is a search/extraction condition. It must never
+  // gate a generic scroll (kind scroll_changed): a page with no
+  // results collection reports count 0 even when the scroll moved
+  // perfectly. verifyFor strips it from scroll actions; this guard
+  // also covers verifies constructed/recorded elsewhere. For every
+  // other kind the check stays exactly as strict as before.
+  const ignored = [...(Array.isArray(v.ignoredConditions) ? v.ignoredConditions : [])];
+  if (v.minCount && v.kind === "scroll_changed")
+    ignored.push(`results count >= ${v.minCount}`);
+  else if (v.minCount)
+    add((probe.count || 0) >= v.minCount, `results count >= ${v.minCount} (actual: ${probe.count || 0})`);
+  if (ignored.length)
+    add(true, `ignored not-applicable condition(s) for scroll: ${ignored.join(", ")} (search-results verification does not gate a generic scroll)`);
   if (v.enabled != null) add((!probe.submitDisabled) === v.enabled, `submit/control enabled=${v.enabled} (actual disabled=${!!probe.submitDisabled})`);
   if (v.nonEmpty || v.kind === "non_empty")
     add(!isEmptyValue(probe.data != null ? probe.data : text),
@@ -680,7 +716,7 @@ export function buildPlanPrompt({ instruction, profile, fields, page, coverageFe
     "STATE: every read/extract/decision MUST carry \"saveAs\":\"key\"; later actions reference the value as {{state.key}} (in value/instruction/url/verify). Extracted data is stored structured: if an extract returns fields (e.g. city/region/country), reference individual fields as {{state.key.city}} — NEVER interpolate the whole object {{state.key}} into a URL/query/text, that action will hard-fail before execution. Never re-guess a value you already extracted.",
     coverageFeedback ? `COVERAGE FEEDBACK — your previous plan was rejected: ${coverageFeedback} Fix exactly these problems and return the complete corrected plan with full requirements coverage.` : "",
     '{"type":"done","output":"result if asked, else empty","summary":"what was accomplished"}',
-    "VERIFICATION (critical): execution is NOT completion. Every important action MUST carry a \"verify\" completion condition checked deterministically in the DOM. Examples: navigate -> {\"verify\":{\"urlIncludes\":\"wikipedia.org\"}}; For urlIncludes copy a stable substring VERBATIM from the actual target URL in the task — never invent a canonicalized variant (no added underscores, spaces or re-encoding); prefer the hostname or a short path fragment exactly as given; search -> {\"verify\":{\"selector\":\".searchresults, .mw-search-results\",\"minCount\":1}} or textIncludes; type -> {\"verify\":{\"valueEquals\":\"exact text typed\"}}; selection/check-in -> {\"verify\":{\"textIncludes\":\"selected item name\"}}; submission/post -> {\"verify\":{\"textIncludes\":\"success text or posted content\",\"enabled\":true}} — an empty composer with a disabled submit button is FAILURE, never done. extract -> add \"saveAs\":\"key\" so later actions can reference {{state.key}} instead of guessing. If verification fails the router retries/escalates and the final status is PARTIAL/FAILED — never claim done unless the final state proves it.",
+    "VERIFICATION (critical): execution is NOT completion. Every important action MUST carry a \"verify\" completion condition checked deterministically in the DOM. Examples: navigate -> {\"verify\":{\"urlIncludes\":\"wikipedia.org\"}}; For urlIncludes copy a stable substring VERBATIM from the actual target URL in the task — never invent a canonicalized variant (no added underscores, spaces or re-encoding); prefer the hostname or a short path fragment exactly as given; search -> {\"verify\":{\"selector\":\".searchresults, .mw-search-results\",\"minCount\":1}} or textIncludes (minCount/results conditions belong ONLY on the search/extract action itself — NEVER attach them to a scroll action; scroll movement is verified automatically); type -> {\"verify\":{\"valueEquals\":\"exact text typed\"}}; selection/check-in -> {\"verify\":{\"textIncludes\":\"selected item name\"}}; submission/post -> {\"verify\":{\"textIncludes\":\"success text or posted content\",\"enabled\":true}} — an empty composer with a disabled submit button is FAILURE, never done. extract -> add \"saveAs\":\"key\" so later actions can reference {{state.key}} instead of guessing. If verification fails the router retries/escalates and the final status is PARTIAL/FAILED — never claim done unless the final state proves it.",
     "CONDITIONAL GATES (critical): whenever the task contains a condition — \"if X then do not proceed / stop / only continue if / verify before / retry until\" — you MUST emit a decision GATE at that point, never a plain decision. The router enforces it deterministically: if the answer does not match \"expect\", the plan stops or retries and later actions do NOT run.",
     'Gate fields: "expect" = the exact answer that allows proceeding (prefer "yes"/"no" and phrase the question so the proceeding answer is clear); "onFail" = {"action":"stop"} OR {"action":"retry_from_step","step":N,"maxRetries":2} where N is the 1-based number of the earlier action to retry from (actions are numbered from 1 in plan order); "failMessage" = clear reason. Example — task says connect VPN, verify location is not Pakistan, if still Pakistan retry VPN and do not open Facebook: ... {"type":"extract","instruction":"detected city, region, country"}, {"type":"decision","question":"Is the detected country different from Pakistan (VPN connected)?","expect":"yes","onFail":{"action":"retry_from_step","step":1,"maxRetries":2},"failMessage":"VPN not connected (still Pakistan) — not proceeding"}, then the Facebook actions AFTER the gate.',
     "VPN/PIA (critical): if the task mentions connecting a VPN / PIA extension, emit {\"type\":\"vpn_connect\",\"location\":\"region/city if named, else empty\"} as the FIRST action. The router opens the REAL installed extension (detected from the profile), clicks connect and verifies — deterministically, no AI. NEVER navigate to a chrome-extension:// URL and NEVER invent an extension ID; you cannot know it. Do not add a separate act to click the connect button; vpn_connect does it. Then verify location (navigate mylocation.org, extract, decision GATE) as the task requires.",
