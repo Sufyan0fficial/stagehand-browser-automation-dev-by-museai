@@ -396,7 +396,7 @@ or deleted; as-is it misleads any new reader.
 
 ## Improvement plan (ordered by impact)
 
-1. **Structured state + safe interpolation** (§4) — **ADDRESSED 2026-12-30** (see HYBRID_ARCHITECTURE.md 'Assessment top-3 fixes'; commit referenced in git log) — store extracted
+1. **Structured state + safe interpolation** (§4) — **ADDRESSED 2026-12-30** (see HYBRID_ARCHITECTURE.md 'Assessment top-3 fixes'; commit `2da6353`) — store extracted
    values as parsed data (unwrap `{extraction}`), resolve
    `{{state.a.b}}` into objects, render objects into strings only via
    an explicit join/format, and hard-fail any action still containing
