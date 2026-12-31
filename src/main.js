@@ -9,6 +9,8 @@ import {
   detectOpenProfiles,
   chromeProcesses,
   terminateChromePid,
+  chromeWindows,
+  closeChromeWindows,
 } from "./profiles.js";
 import { reconcileOpened } from "./openState.js";
 import { classifyChromeProcesses, planClose, mainLaunchedFor } from "./closeLogic.js";
@@ -149,13 +151,20 @@ ipcMain.handle("get-state", () => {
     openKind: automationOpen && mainOpen ? "both"
       : automationOpen ? "automation"
       : mainOpen ? "main" : null,
-    closeable: plan.action !== "refuse",
+    // Close is enabled for every detected-open profile (except while
+    // its agent runs). The hint explains the method, not a refusal:
+    // shared main Chrome closes only this profile's window by handle.
+    closeable: info.openDirs.has(p.dir) && plan.code !== "agent-running",
     closeHint:
-      plan.action === "cdp-close"
-        ? "Close this profile's automation Chrome window (other profiles untouched)"
-        : plan.action === "graceful-main-close"
-          ? "Close this profile (only profile open in your normal Chrome)"
-          : plan.reason,
+      plan.code === "agent-running"
+        ? plan.reason
+        : plan.action === "cdp-close"
+          ? "Close this profile's automation Chrome window (other profiles untouched)"
+          : plan.action === "graceful-main-close"
+            ? "Close this profile (only profile open in your normal Chrome)"
+            : plan.action === "window-close"
+              ? "Close only this profile's window in your normal Chrome (other open profiles stay open)"
+              : "Close this profile's Chrome window (other profiles untouched)",
     fields: normalizeProfileFields(settings.profileFields?.[p.dir]),
     instructionSource: resolveInstruction(
       settings.globalInstruction,
@@ -203,9 +212,10 @@ ipcMain.handle("open-profile", (_e, { profileDir }) => {
 
 // Close ONLY this profile, verified. Automation instance: CDP
 // Browser.close, fallback terminates only exact launcher-matched PIDs.
-// Main Chrome: graceful close only when this is the sole open profile;
-// with other profiles open it refuses rather than close them too.
-// Disabled while an agent run is active/queued on the profile.
+// Main Chrome: sole profile -> graceful process close; shared with
+// other profiles -> WM_CLOSE only this profile's identified window(s),
+// never the shared process. Disabled only while an agent run is
+// active/queued on the profile.
 const closingDirs = new Set();
 ipcMain.handle("close-profile", async (_e, { profileDir }) => {
   if (closingDirs.has(profileDir)) {
@@ -221,11 +231,16 @@ ipcMain.handle("close-profile", async (_e, { profileDir }) => {
     const result = await closeProfile({
       profileDir,
       profileName: profile.name,
+      profile,
+      allProfiles: listChromeProfiles(userDataDir),
       realUserDataDir: userDataDir,
       launcherBaseDir: app.getPath("userData"),
       agentRunning:
         runningAgents.has(profileDir) ||
         agentQueue.some((q) => q.profileDir === profileDir),
+      assumeMainOpen:
+        sessionOpened.has(profileDir) &&
+        Date.now() - sessionOpened.get(profileDir) < 20000,
       pollMs: 1000,
       deps: {
         getProcesses: chromeProcesses,
@@ -236,6 +251,8 @@ ipcMain.handle("close-profile", async (_e, { profileDir }) => {
         },
         cdpClose: cdpBrowserClose,
         terminatePid: terminateChromePid,
+        listChromeWindows: chromeWindows,
+        closeChromeWindows,
         log,
       },
     });

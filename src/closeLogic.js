@@ -12,8 +12,13 @@
 //  - Main Chrome, and this is the ONLY profile with an open window:
 //    graceful close of the main browser process (WM_CLOSE / SIGTERM,
 //    never force) closes only this profile.
-//  - Main Chrome with other profiles open: refuse. The user closes
-//    that one window manually; nothing is touched.
+//  - Main Chrome with other profiles open: close ONLY this profile's
+//    window(s) by handle (WM_CLOSE to the HWND). The window is
+//    identified by exact profile-name/email match against the window
+//    title's profile segment and the toolbar avatar button's
+//    accessibility name (matchChromeWindows below). If identification
+//    is not confident, nothing is closed and the full window
+//    inventory is logged so the mismatch is diagnosable.
 
 const PROFILE_DIR_RE = /^(Default|Profile \d+)$/;
 
@@ -88,7 +93,9 @@ export function classifyChromeProcesses(processes, { realUserDataDir, launcherBa
  *  mainBrowserPids: PIDs of the main Chrome browser process
  *  agentRunning:    an agent run is active/queued on this profile
  * Returns { action, reason, ... } where action is one of
- * "cdp-close" | "graceful-main-close" | "refuse".
+ * "cdp-close" | "graceful-main-close" | "window-close" | "refuse".
+ * Refusal is only for agent-running or not-detected-open; every open
+ * profile has a close path.
  */
 export function planClose({
   profileDir,
@@ -120,47 +127,24 @@ export function planClose({
   }
   // Main Chrome only from here.
   const others = mainOpenDirs.filter((d) => d !== profileDir);
-  if (others.length > 0) {
+  if (others.length === 0 && mainLaunchedForDir && mainBrowserPids.length === 1) {
+    // Fast path: sole open profile in a Chrome launched for it, so
+    // gracefully closing that one browser process closes only it.
     return {
-      action: "refuse",
-      code: "shared-main-chrome",
-      others,
-      reason:
-        `This profile is open in your normal Chrome together with ` +
-        `${others.length} other profile(s) (${others.join(", ")}). ` +
-        `They share one Chrome process, so the app cannot close only this ` +
-        `profile without closing the others. Close this profile's window ` +
-        `manually — nothing was closed.`,
+      action: "graceful-main-close",
+      code: "main-only-profile",
+      pid: mainBrowserPids[0],
     };
   }
-  if (!mainLaunchedForDir) {
-    // Detection says sole open profile, but the browser process was
-    // launched for a different profile (or none named): last_active
-    // detection can lag, so do not risk closing other profiles.
-    return {
-      action: "refuse",
-      code: "main-not-launched-for-profile",
-      reason:
-        `This profile is open in your normal Chrome, but that Chrome ` +
-        `instance was not launched for this profile, so the app cannot ` +
-        `prove closing it would not disturb other profiles. Close this ` +
-        `profile's window manually — nothing was closed.`,
-    };
-  }
-  if (mainBrowserPids.length !== 1) {
-    return {
-      action: "refuse",
-      code: "main-pid-ambiguous",
-      reason:
-        `Could not identify exactly one main Chrome process ` +
-        `(found ${mainBrowserPids.length}), so nothing was closed. ` +
-        `Close this profile's window manually.`,
-    };
-  }
+  // Shared main Chrome (the normal case: several profiles open), or
+  // sole profile but the instance/pid cannot prove process-level
+  // close is safe: close only this profile's window(s) by handle.
+  // The shared process is never signalled.
   return {
-    action: "graceful-main-close",
-    code: "main-only-profile",
-    pid: mainBrowserPids[0],
+    action: "window-close",
+    code: others.length > 0 ? "shared-main-chrome" : "main-window-close",
+    others,
+    mainBrowserPids,
   };
 }
 
@@ -173,9 +157,152 @@ export function mainLaunchedFor(classified, profileDir) {
   return dirs.length === 0 && profileDir === "Default";
 }
 
-/** Close button label/state for a profile row. */
-export function closeButtonState({ isOpen = false, isClosing = false, closeable = false, hint = "" } = {}) {
+/** Close button label/state for a profile row. Enabled for every
+ * detected-open profile except while an agent run is active on it or
+ * a close is already in flight. */
+export function closeButtonState({ isOpen = false, isClosing = false, agentRunning = false, hint = "" } = {}) {
   if (isClosing) return { text: "Closing…", disabled: true, title: hint };
   if (!isOpen) return { text: "Close", disabled: true, title: "Profile is not open" };
-  return { text: "Close", disabled: !closeable, title: hint };
+  if (agentRunning) {
+    return {
+      text: "Close", disabled: true,
+      title: "Agent is running on this profile — stop the run before closing it",
+    };
+  }
+  return { text: "Close", disabled: false, title: hint || "Close this profile's Chrome window (other profiles untouched)" };
+}
+
+// ---- Window -> profile identification (shared main Chrome) ----
+//
+// Chrome gives no per-window profile API, but two exact signals exist
+// when several profiles share one user-data dir:
+//  1. Window title carries the profile name as a segment, e.g.
+//     "Inbox - USA1 - Google Chrome" / "Inbox - Google Chrome - USA1".
+//  2. The toolbar avatar/profile button's accessibility name is the
+//     profile name (and/or signed-in name/email).
+// A window is claimed for a profile only on an EXACT candidate match
+// (profile name, signed-in name, or email) that is unique across all
+// profiles and not contradicted by another profile matching the same
+// window. Anything else is ambiguous/not-found and nothing closes.
+
+const normName = (s) => String(s || "").trim().replace(/\s+/g, " ").toLowerCase();
+
+function profileCandidates(profile) {
+  return [profile?.name, profile?.gaiaName, profile?.email]
+    .map((s) => String(s || "").trim())
+    .filter(Boolean);
+}
+
+/** Exact candidate segments in a button accessibility name. */
+function buttonSegments(name) {
+  const raw = String(name || "").trim();
+  if (!raw) return [];
+  const segs = new Set();
+  for (const part of raw.split(/[\n\r,;|]+/)) {
+    const p = part.trim().replace(/^profile\s*:\s*/i, "").trim();
+    if (p) segs.add(normName(p));
+    const paren = p.match(/^(.*?)\s*\(([^)]+)\)\s*$/);
+    if (paren) {
+      if (paren[1].trim()) segs.add(normName(paren[1]));
+      if (paren[2].trim()) segs.add(normName(paren[2]));
+    }
+  }
+  return [...segs];
+}
+
+/** Profile-name segment of a Chrome window title, if present. */
+function titleProfileSegments(title) {
+  const parts = String(title || "").split(/\s[-–—]\s/).map((s) => s.trim()).filter(Boolean);
+  const segs = new Set();
+  for (let i = 0; i < parts.length; i++) {
+    const isChrome = /^google chrome$/i.test(parts[i]) || /^chrome$/i.test(parts[i]);
+    if (!isChrome) continue;
+    if (i > 0) segs.add(normName(parts[i - 1])); // "Tab - <Profile> - Google Chrome"
+    if (i < parts.length - 1) segs.add(normName(parts[i + 1])); // "Tab - Google Chrome - <Profile>"
+  }
+  return [...segs];
+}
+
+/**
+ * Match enumerated Chrome windows to one profile.
+ *  windows: [{ hwnd, pid, title, className, buttons: [name|{name}] }]
+ *  target:  { dir, name, gaiaName, email }
+ *  allProfiles: every profile (for candidate-uniqueness checks)
+ *  mainPids: when non-empty, only windows of these PIDs are eligible
+ * Returns { status: "matched"|"ambiguous"|"not-found", hwnds,
+ *           matched: [window...], inventory: [line...], reason }
+ */
+export function matchChromeWindows(windows, target, allProfiles = [], mainPids = []) {
+  const eligible = (windows || []).filter((w) => {
+    if (!w || w.hwnd == null) return false;
+    if (w.className && w.className !== "Chrome_WidgetWin_1") return false;
+    if (mainPids.length && !mainPids.includes(Number(w.pid))) return false;
+    return true;
+  });
+
+  // Candidate -> owning profile dirs. A candidate shared by two
+  // profiles (e.g. duplicate profile names) cannot identify a window.
+  const owners = new Map();
+  for (const p of allProfiles.length ? allProfiles : [target]) {
+    for (const c of profileCandidates(p)) {
+      const key = normName(c);
+      if (!owners.has(key)) owners.set(key, new Set());
+      owners.get(key).add(p.dir);
+    }
+  }
+  const targetCands = profileCandidates(target).map(normName);
+  const uniqueTargetCands = targetCands.filter(
+    (c) => owners.get(c)?.size === 1 && owners.get(c).has(target.dir)
+  );
+
+  const inventory = [];
+  const matched = [];
+  let ambiguous = null;
+  for (const w of eligible) {
+    const buttonNames = (w.buttons || []).map((b) => (typeof b === "string" ? b : b?.name)).filter(Boolean);
+    const segs = new Set([
+      ...titleProfileSegments(w.title),
+      ...buttonNames.flatMap(buttonSegments),
+    ]);
+    const hitTarget = targetCands.filter((c) => segs.has(c));
+    const hitUnique = uniqueTargetCands.filter((c) => segs.has(c));
+    const hitOthers = [...segs].filter(
+      (s) => owners.has(s) && ![...owners.get(s)].every((d) => d === target.dir)
+    );
+    inventory.push(
+      `hwnd=${w.hwnd} pid=${w.pid} title=${JSON.stringify(w.title || "")} ` +
+      `toolbarButtons=[${buttonNames.map((n) => JSON.stringify(n)).join(", ")}]` +
+      (hitTarget.length ? ` matchedCandidate=${JSON.stringify(hitTarget[0])}` : "")
+    );
+    if (!hitTarget.length) continue;
+    if (hitUnique.length && !hitOthers.length) {
+      matched.push(w);
+    } else if (!ambiguous) {
+      ambiguous = hitOthers.length
+        ? `window hwnd=${w.hwnd} also matches another profile (${hitOthers.join(", ")})`
+        : `profile name ${JSON.stringify(target.name)} is shared by multiple profiles, so its windows cannot be told apart`;
+    }
+  }
+
+  if (matched.length && !ambiguous) {
+    return {
+      status: "matched",
+      hwnds: matched.map((w) => w.hwnd),
+      matched,
+      inventory,
+      reason: `identified ${matched.length} window(s) for ${target.dir} by exact profile match`,
+    };
+  }
+  if (ambiguous) {
+    return { status: "ambiguous", hwnds: [], matched: [], inventory, reason: ambiguous };
+  }
+  return {
+    status: "not-found",
+    hwnds: [],
+    matched: [],
+    inventory,
+    reason:
+      `no Chrome window could be identified as ${target.name} (${target.dir}) ` +
+      `by exact profile name/email match in its title or toolbar profile button`,
+  };
 }

@@ -1,6 +1,6 @@
 // Chrome profile portal + AI task agent.
 // Profiles: Open (disabled "Opened" while open), Close (only that
-// profile; disabled with a reason when it cannot be closed safely),
+// profile's window; enabled whenever it is open, agent run aside),
 // Remove (portal-only), Removed tab + Recover. Agent: global instruction, optional per-profile
 // instruction (wins over global), per-profile location / primary
 // location / note fields, Run Agent with live log, stop/resume. No approval prompts — assigned task has full approval.
@@ -124,9 +124,9 @@ function profileRow(p) {
       }
     };
 
-    // Close: enabled only when the profile is detected open AND can be
-    // closed without touching other profiles (main decides; the hint
-    // explains any refusal, e.g. shared main Chrome or agent running).
+    // Close: enabled for every detected-open profile except while its
+    // agent runs (main decides closeable; the hint explains the method,
+    // e.g. closing only this profile's window in shared main Chrome).
     const closeBtn = el("button", "close-profile");
     closeBtn.dataset.dir = p.dir;
     if (closingDirs.has(p.dir)) {

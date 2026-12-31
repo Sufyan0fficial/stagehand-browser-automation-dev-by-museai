@@ -4,6 +4,7 @@ import {
   classifyChromeProcesses,
   planClose,
   closeButtonState,
+  matchChromeWindows,
 } from "../src/closeLogic.js";
 import { closeProfile } from "../src/closeProfile.js";
 
@@ -42,13 +43,13 @@ test("planClose: only when open; agent-running guard wins", () => {
   assert.equal(running.code, "agent-running");
 });
 
-test("planClose: shared main Chrome refuses, sole profile closes gracefully", () => {
+test("planClose: shared main Chrome closes by window, sole profile gracefully", () => {
   const shared = planClose({
     profileDir: "Profile 2",
     mainOpenDirs: ["Profile 2", "Profile 5"],
     mainBrowserPids: [100],
   });
-  assert.equal(shared.action, "refuse");
+  assert.equal(shared.action, "window-close");
   assert.equal(shared.code, "shared-main-chrome");
   assert.deepEqual(shared.others, ["Profile 5"]);
 
@@ -61,25 +62,23 @@ test("planClose: shared main Chrome refuses, sole profile closes gracefully", ()
   assert.equal(sole.action, "graceful-main-close");
   assert.equal(sole.pid, 100);
 
+  // Ambiguous PID or not launched for this profile: never signal the
+  // process, but the profile's own window can still be closed.
   const ambiguous = planClose({
     profileDir: "Profile 2",
     mainOpenDirs: ["Profile 2"],
     mainBrowserPids: [100, 101],
     mainLaunchedForDir: true,
   });
-  assert.equal(ambiguous.action, "refuse");
-  assert.equal(ambiguous.code, "main-pid-ambiguous");
+  assert.equal(ambiguous.action, "window-close");
 
-  // Sole detected, but Chrome was launched for another profile:
-  // detection lag could hide other profiles -> refuse.
   const notLaunchedFor = planClose({
     profileDir: "Profile 2",
     mainOpenDirs: ["Profile 2"],
     mainBrowserPids: [100],
     mainLaunchedForDir: false,
   });
-  assert.equal(notLaunchedFor.action, "refuse");
-  assert.equal(notLaunchedFor.code, "main-not-launched-for-profile");
+  assert.equal(notLaunchedFor.action, "window-close");
 
   const automation = planClose({
     profileDir: "Profile 2", automationOpen: true,
@@ -89,17 +88,83 @@ test("planClose: shared main Chrome refuses, sole profile closes gracefully", ()
   assert.equal(automation.alsoMainOpen, true);
 });
 
-test("closeButtonState: enabled only when open and closeable", () => {
-  assert.equal(closeButtonState({ isOpen: false, closeable: true }).disabled, true);
-  assert.equal(closeButtonState({ isOpen: true, closeable: false }).disabled, true);
-  assert.equal(closeButtonState({ isOpen: true, closeable: true }).disabled, false);
+test("closeButtonState: enabled for every open profile, agent run aside", () => {
+  assert.equal(closeButtonState({ isOpen: false }).disabled, true);
+  // Open in shared main Chrome: enabled (regression: all buttons were
+  // disabled in exactly this, the normal, case).
+  assert.equal(closeButtonState({ isOpen: true }).disabled, false);
+  assert.equal(closeButtonState({ isOpen: true, agentRunning: true }).disabled, true);
   assert.equal(closeButtonState({ isClosing: true }).text, "Closing…");
+});
+
+const PROFILES = [
+  { dir: "Profile 2", name: "USA1", email: "usa1@example.com" },
+  { dir: "Profile 5", name: "USA5", email: "usa5@example.com" },
+];
+const win = (hwnd, title, buttons = []) => ({
+  hwnd, pid: 100, title, className: "Chrome_WidgetWin_1", buttons,
+});
+
+test("matchChromeWindows: exact title/button match, only that profile", () => {
+  const windows = [
+    win(11, "Inbox - USA1 - Google Chrome", ["Back", "USA1"]),
+    win(12, "Facebook - USA5 - Google Chrome", ["Back", "USA5"]),
+    win(13, "YouTube - Google Chrome", ["Back"]),
+  ];
+  const m = matchChromeWindows(windows, PROFILES[0], PROFILES, [100]);
+  assert.equal(m.status, "matched");
+  assert.deepEqual(m.hwnds, [11]);
+  assert.equal(m.inventory.length, 3);
+  assert.match(m.inventory[0], /hwnd=11/);
+});
+
+test("matchChromeWindows: multiple windows of one profile all match", () => {
+  const windows = [
+    win(11, "Inbox - Google Chrome - USA1"),
+    win(12, "Docs - USA1 - Google Chrome"),
+    win(13, "Facebook - USA5 - Google Chrome"),
+  ];
+  const m = matchChromeWindows(windows, PROFILES[0], PROFILES, [100]);
+  assert.equal(m.status, "matched");
+  assert.deepEqual(m.hwnds, [11, 12]);
+});
+
+test("matchChromeWindows: email button match; wrong pid/class excluded", () => {
+  const windows = [
+    win(11, "Inbox - Google Chrome", ["usa1@example.com"]),
+    { hwnd: 12, pid: 999, title: "Inbox - USA1 - Google Chrome", className: "Chrome_WidgetWin_1", buttons: [] },
+    { hwnd: 13, pid: 100, title: "Inbox - USA1 - Google Chrome", className: "Other", buttons: [] },
+  ];
+  const m = matchChromeWindows(windows, PROFILES[0], PROFILES, [100]);
+  assert.deepEqual(m.hwnds, [11]);
+});
+
+test("matchChromeWindows: duplicate profile names are ambiguous, no guess", () => {
+  const dup = [
+    { dir: "Profile 2", name: "USA", email: "a@example.com" },
+    { dir: "Profile 5", name: "USA", email: "b@example.com" },
+  ];
+  const m = matchChromeWindows(
+    [win(11, "Inbox - USA - Google Chrome")], dup[0], dup, [100]
+  );
+  assert.equal(m.status, "ambiguous");
+  assert.deepEqual(m.hwnds, []);
+});
+
+test("matchChromeWindows: not found reports inventory, closes nothing", () => {
+  const m = matchChromeWindows(
+    [win(11, "Inbox - Google Chrome", ["Back", "Profile"])],
+    PROFILES[0], PROFILES, [100]
+  );
+  assert.equal(m.status, "not-found");
+  assert.deepEqual(m.hwnds, []);
+  assert.match(m.inventory[0], /toolbarButtons/);
 });
 
 // ---- orchestration with injected OS deps ----
 
-function harness({ processes, mainDirs }) {
-  const state = { processes, mainDirs, terminated: [], logs: [], cdpCalls: 0 };
+function harness({ processes, mainDirs, windows = [] }) {
+  const state = { processes, mainDirs, windows, terminated: [], logs: [], cdpCalls: 0, closedHwnds: [] };
   const deps = {
     getProcesses: () => state.processes,
     detectMainOpenDirs: () => state.mainDirs,
@@ -108,6 +173,11 @@ function harness({ processes, mainDirs }) {
       state.terminated.push({ pid, ...opts });
       state.processes = state.processes.filter((p) => p.pid !== pid);
       return true;
+    },
+    listChromeWindows: () => state.windows,
+    closeChromeWindows: (hwnds) => {
+      state.closedHwnds.push(...hwnds);
+      return hwnds;
     },
     sleep: async () => {},
     log: (l) => state.logs.push(l),
@@ -198,19 +268,76 @@ test("closeProfile: sole main profile graceful close, never force", async () => 
   assert.deepEqual(state.terminated, [{ pid: 100, force: false }]);
 });
 
-test("closeProfile: shared main Chrome refuses and touches nothing", async () => {
+test("closeProfile: shared main Chrome closes only this profile's window", async () => {
   const { state, deps } = harness({
     processes: [mainProc(100)],
     mainDirs: ["Profile 2", "Profile 5"],
+    windows: [
+      win(11, "Inbox - USA1 - Google Chrome", ["USA1"]),
+      win(12, "Facebook - USA5 - Google Chrome", ["USA5"]),
+    ],
+  });
+  deps.closeChromeWindows = (hwnds) => {
+    state.closedHwnds.push(...hwnds);
+    state.mainDirs = ["Profile 5"]; // only Profile 2's window closed
+    return hwnds;
+  };
+  const res = await closeProfile({
+    profileDir: "Profile 2", profile: PROFILES[0], allProfiles: PROFILES,
+    realUserDataDir: REAL, launcherBaseDir: BASE,
+    deps, verifyTimeoutMs: 100, pollMs: 1,
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(state.closedHwnds, [11]); // USA5's window untouched
+  assert.deepEqual(state.terminated, []); // shared process never signalled
+  assert.ok(state.processes.some((p) => p.pid === 100));
+  assert.ok(state.logs.some((l) => l.includes("window inventory")));
+  assert.ok(state.logs.some((l) => l.includes("verified closed")));
+});
+
+test("closeProfile: unidentifiable window fails honestly, touches nothing", async () => {
+  const { state, deps } = harness({
+    processes: [mainProc(100)],
+    mainDirs: ["Profile 2", "Profile 5"],
+    windows: [win(11, "Inbox - Google Chrome", ["Back", "Profile"])],
   });
   const res = await closeProfile({
-    profileDir: "Profile 2", realUserDataDir: REAL, launcherBaseDir: BASE,
+    profileDir: "Profile 2", profile: PROFILES[0], allProfiles: PROFILES,
+    realUserDataDir: REAL, launcherBaseDir: BASE,
     deps, verifyTimeoutMs: 20, pollMs: 1,
   });
   assert.equal(res.ok, false);
-  assert.equal(res.code, "shared-main-chrome");
+  assert.equal(res.code, "window-not-found");
+  assert.deepEqual(state.closedHwnds, []);
   assert.deepEqual(state.terminated, []);
-  assert.equal(state.cdpCalls, 0);
+  assert.ok(state.logs.some((l) => l.includes("hwnd=11")));
+});
+
+test("closeProfile: automation + main both open closes both", async () => {
+  const { state, deps } = harness({
+    processes: [autoProc(200, "Profile 2"), mainProc(100)],
+    mainDirs: ["Profile 2", "Profile 5"],
+    windows: [
+      win(11, "Inbox - USA1 - Google Chrome", ["USA1"]),
+      win(12, "Facebook - USA5 - Google Chrome", ["USA5"]),
+    ],
+  });
+  deps.cdpClose = async () => {
+    state.processes = state.processes.filter((p) => p.pid !== 200);
+  };
+  deps.closeChromeWindows = (hwnds) => {
+    state.closedHwnds.push(...hwnds);
+    state.mainDirs = ["Profile 5"];
+    return hwnds;
+  };
+  const res = await closeProfile({
+    profileDir: "Profile 2", profile: PROFILES[0], allProfiles: PROFILES,
+    realUserDataDir: REAL, launcherBaseDir: BASE,
+    deps, verifyTimeoutMs: 100, pollMs: 1,
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(state.closedHwnds, [11]);
+  assert.deepEqual(state.terminated, []);
 });
 
 test("closeProfile: agent running refuses before any signal", async () => {

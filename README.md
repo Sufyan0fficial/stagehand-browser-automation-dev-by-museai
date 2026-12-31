@@ -64,10 +64,12 @@ Linux (via electron-builder).
 
 The portal lists Chrome profiles with search. **Open** opens that one
 profile (button reads disabled "Opened" while it is open). **Close**
-closes only that profile: an automation/agent instance via CDP, or a
-profile that is the only one open in a normal Chrome instance launched
-for that profile, via a graceful
-close. If other profiles are open in the same normal Chrome, Close is
-disabled with the reason — they share one Chrome process and the app
-will not close them. **Remove** hides a profile from this list only
+is enabled for every open profile (except while its agent runs) and
+closes only that profile: an automation/agent instance via CDP; a
+profile open in normal Chrome by closing only its own window(s)
+(identified by exact profile name/email in the window title / toolbar
+profile button), even when other profiles share that Chrome process —
+they stay open, and the shared process is never killed. If a window
+cannot be identified confidently, nothing closes and the log shows
+the full window inventory. **Remove** hides a profile from this list only
 (never deletes the Chrome profile); the Removed tab recovers it.

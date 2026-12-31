@@ -205,32 +205,45 @@ Chrome/Gemini key here) — user's neutral-site run is the proof.
   (navigate/scroll/wait/read/extract/decision/tabs/vpn_connect)
   re-execute as before.
 
-## Portal: Close profile button (2026-12-31)
+## Portal: Close profile button (2026-12-31, fixed same day)
 
-Each profile row has a **Close** button next to Open, enabled only
-when the profile is detected open AND can be closed without touching
-other profiles (`src/closeLogic.js` decision logic,
-`src/closeProfile.js` verified orchestration; detection now also
-reports where a profile is open: main Chrome vs automation instance).
+Each profile row has a **Close** button next to Open, enabled for
+every detected-open profile except while an agent run is active/queued
+on it or a close is in flight (`src/closeLogic.js` decision logic,
+`src/closeProfile.js` verified orchestration). First version refused
+shared-main-Chrome profiles, which disabled every button in the
+normal case (several profiles open in normal Chrome); that refusal
+design was removed.
 
 - **Automation instance** (agent left it open): graceful CDP
   `Browser.close` via the launcher dir's `DevToolsActivePort`;
   fallback terminates only PIDs whose `--user-data-dir` exactly
   equals that profile's launcher dir (exact match — "Profile 2"
   never matches "Profile 20"). Verified by polling until the
-  automation process is gone.
+  automation process is gone. If the profile is also open in normal
+  Chrome, that window is closed too (below).
 - **Main Chrome, sole open profile and that Chrome instance was
-  launched for this profile**: graceful close of the main
-  browser process by PID (WM_CLOSE/SIGTERM, never force), verified
-  against open-profile detection. State is re-checked immediately
-  before signalling.
-- **Main Chrome with other profiles open**: refused — they share one
-  browser process, so closing it would close them too. The button is
-  disabled with that reason as its tooltip; the user closes that one
-  window manually. Nothing is ever killed by image name.
+  launched for this profile**: graceful close of the main browser
+  process by PID (WM_CLOSE/SIGTERM, never force), verified against
+  open-profile detection. State is re-checked immediately before
+  signalling.
+- **Main Chrome with other profiles open** (shared process): close
+  ONLY this profile's window(s) by handle. Windows are enumerated
+  (HWND/PID/title/class) with toolbar-button accessibility names via
+  UI Automation; a window is claimed only on an exact, unique
+  profile-name/signed-in-name/email match in the title's profile
+  segment or the avatar button name, with no other profile matching
+  the same window. WM_CLOSE goes to those handles only (re-verified
+  PID+class first); the shared process is never signalled and nothing
+  is killed by image name. Duplicate profile names or no confident
+  match: nothing closes, FAILED is reported with the full window
+  inventory in the log for diagnosis.
 - **Agent running/queued on the profile**: Close disabled (stop the
   run first) rather than yanking the browser mid-run.
-- Every attempt logs requested/method/verified-or-failed in the log
-  panel; a still-open profile after the bounded wait is reported as
-  FAILED, never claimed closed. Open re-enables once detection says
-  the profile is closed.
+- Every attempt logs requested/inventory/method/verified-or-failed
+  in the log panel; a still-open profile after the bounded wait is
+  reported as FAILED, never claimed closed. Open re-enables once
+  detection says the profile is closed.
+- Not live-verified agent-side: the Windows UIA enumeration and
+  WM_CLOSE delivery are unit-tested decision logic behind injected
+  deps; the user's machine run is the proof.

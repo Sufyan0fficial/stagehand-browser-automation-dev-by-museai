@@ -78,6 +78,7 @@ export function listChromeProfiles(userDataDir = chromeUserDataDir()) {
       dir,
       name: info.name || dir,
       email: info.user_name || "",
+      gaiaName: info.gaia_name || "",
       path: full,
     });
   }
@@ -320,4 +321,163 @@ export function detectOpenProfiles(userDataDir = chromeUserDataDir(), knownLines
     detected.add(dir);
   }
   return { detected: [...detected], chromeRunning: isChromeRunning(userDataDir) };
+}
+
+// ---- Per-window close for shared main Chrome (Windows) ----
+//
+// Several profiles open in normal Chrome are windows inside ONE
+// browser process, so the only safe way to close one profile is to
+// WM_CLOSE its own top-level window handle(s). These helpers enumerate
+// Chrome windows (HWND, PID, title) plus the accessibility names of
+// toolbar buttons near the top of each window (the avatar/profile
+// button carries the profile name), and post WM_CLOSE to specific
+// handles after re-verifying PID + window class. Identification of
+// WHICH handle belongs to a profile is pure logic in closeLogic.js
+// (matchChromeWindows); nothing here guesses.
+
+const WIN32_WINDOW_HELPER = `
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class Win32Win {
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  public static string Title(IntPtr h) { var s = new StringBuilder(1024); GetWindowText(h, s, s.Capacity); return s.ToString(); }
+  public static string ClassOf(IntPtr h) { var s = new StringBuilder(256); GetClassName(h, s, s.Capacity); return s.ToString(); }
+  public static List<IntPtr> ChromeWindows() {
+    var list = new List<IntPtr>();
+    EnumWindows((h, l) => {
+      if (IsWindowVisible(h) && ClassOf(h) == "Chrome_WidgetWin_1") list.Add(h);
+      return true;
+    }, IntPtr.Zero);
+    return list;
+  }
+}
+`;
+
+function runPowerShell(script, env = {}) {
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
+  return execFileSync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+    { encoding: "utf8", windowsHide: true, timeout: 30000, env: { ...process.env, ...env } }
+  );
+}
+
+/**
+ * Enumerate visible Chrome top-level windows with toolbar button
+ * accessibility names. Windows only; [] elsewhere or on failure.
+ * Returns [{ hwnd, pid, title, className, buttons: [name...] }]
+ */
+export function chromeWindows() {
+  if (process.platform !== "win32") return [];
+  const script = `
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition @'
+${WIN32_WINDOW_HELPER}
+'@
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$out = @()
+foreach ($h in [Win32Win]::ChromeWindows()) {
+  $wpid = 0
+  [void][Win32Win]::GetWindowThreadProcessId($h, [ref]$wpid)
+  $rect = New-Object Win32Win+RECT
+  [void][Win32Win]::GetWindowRect($h, [ref]$rect)
+  $buttons = @()
+  try {
+    $el = [System.Windows.Automation.AutomationElement]::FromHandle($h)
+    if ($el) {
+      $cond = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Button)
+      $found = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+      foreach ($b in $found) {
+        try {
+          $name = $b.Current.Name
+          $br = $b.Current.BoundingRectangle
+          # Toolbar row only: below the tab strip, above page content,
+          # small height. (Tab titles / page buttons must not identify
+          # a profile; the avatar button lives in this band.)
+          if ($name -and $br.Height -gt 0 -and $br.Height -lt 90 -and
+              $br.Top -ge ($rect.Top + 30) -and
+              $br.Top -lt ($rect.Top + 125)) {
+            $buttons += $name
+          }
+        } catch {}
+        if ($buttons.Count -ge 40) { break }
+      }
+    }
+  } catch {}
+  $out += [pscustomobject]@{
+    hwnd = $h.ToInt64(); pid = [int]$wpid
+    title = [Win32Win]::Title($h); className = [Win32Win]::ClassOf($h)
+    buttons = @($buttons | Select-Object -Unique)
+  }
+}
+ConvertTo-Json -InputObject @($out) -Compress -Depth 4
+`;
+  try {
+    const out = runPowerShell(script).trim();
+    if (!out) return [];
+    const parsed = JSON.parse(out);
+    return (Array.isArray(parsed) ? parsed : [parsed]).map((w) => ({
+      hwnd: w.hwnd,
+      pid: Number(w.pid),
+      title: w.title || "",
+      className: w.className || "",
+      buttons: Array.isArray(w.buttons) ? w.buttons : w.buttons ? [w.buttons] : [],
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Post WM_CLOSE to specific window handles, re-verifying each handle
+ * still belongs to an expected PID and is a Chrome window first.
+ * Returns the handles actually messaged. Windows only.
+ */
+export function closeChromeWindows(hwnds, expectedPids = []) {
+  if (process.platform !== "win32" || !hwnds?.length) return [];
+  const script = `
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition @'
+${WIN32_WINDOW_HELPER}
+'@
+$targets = $env:PIA_CLOSE_HWNDS -split ',' | Where-Object { $_ }
+$pids = $env:PIA_CLOSE_PIDS -split ',' | Where-Object { $_ } | ForEach-Object { [int]$_ }
+$done = @()
+foreach ($t in $targets) {
+  $h = [IntPtr][int64]$t
+  if (-not [Win32Win]::IsWindowVisible($h)) { continue }
+  if ([Win32Win]::ClassOf($h) -ne 'Chrome_WidgetWin_1') { continue }
+  $wpid = 0
+  [void][Win32Win]::GetWindowThreadProcessId($h, [ref]$wpid)
+  if ($pids.Count -gt 0 -and $pids -notcontains [int]$wpid) { continue }
+  if ([Win32Win]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
+    $done += [int64]$t
+  }
+}
+ConvertTo-Json -InputObject @($done) -Compress
+`;
+  try {
+    const out = runPowerShell(script, {
+      PIA_CLOSE_HWNDS: hwnds.join(","),
+      PIA_CLOSE_PIDS: expectedPids.join(","),
+    }).trim();
+    if (!out) return [];
+    const parsed = JSON.parse(out);
+    return Array.isArray(parsed) ? parsed : [parsed];
+  } catch {
+    return [];
+  }
 }
