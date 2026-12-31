@@ -1,7 +1,7 @@
 {
   "name": "pia-profile-manager",
   "version": "1.0.0",
-  "description": "List Chrome profiles, install + log in the PIA VPN extension in each profile with Stagehand, connect to a per-profile location and verify the public IP.",
+  "description": "Chrome profile portal: open, close, batch open/close, and per-profile Connect (location off, PIA VPN, Muse extension).",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
@@ -12,10 +12,7 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "@browserbasehq/stagehand": "^4.5.0",
-    "adm-zip": "^0.6.1",
-    "playwright-core": "^1.66.1",
-    "zod": "^4.6.7"
+    "adm-zip": "^0.6.1"
   },
   "type": "module",
   "build": {

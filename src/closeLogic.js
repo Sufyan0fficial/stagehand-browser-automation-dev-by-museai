@@ -6,7 +6,7 @@
 // shared with every other open profile. There is no per-profile process
 // to kill there, and killing the shared process would close ALL
 // profiles — which must never happen. So:
-//  - Automation instance (isolated launcher dir, own process + CDP):
+//  - Connect instance (isolated launcher dir, own process + CDP):
 //    close gracefully via CDP Browser.close; fallback terminates only
 //    PIDs whose --user-data-dir exactly equals that launcher dir.
 //  - Main Chrome, and this is the ONLY profile with an open window:
@@ -41,7 +41,7 @@ export function launcherDirFor(launcherBaseDir, profileDir) {
  * processes: [{ pid, commandLine }]
  * Returns {
  *   mainBrowserPids: [pid...],            // user's normal Chrome instance
- *   automationPidsByDir: Map<dir, [pid]>  // isolated launcher instances
+ *   launcherPidsByDir: Map<dir, [pid]>  // isolated launcher instances
  * }
  * Matching is exact on --user-data-dir: ".../launchers/Profile 2" never
  * matches ".../launchers/Profile 20" (a substring match would).
@@ -50,7 +50,7 @@ export function launcherDirFor(launcherBaseDir, profileDir) {
 export function classifyChromeProcesses(processes, { realUserDataDir, launcherBaseDir } = {}) {
   const mainBrowserPids = [];
   const mainCmdlineProfileDirs = [];
-  const automationPidsByDir = new Map();
+  const launcherPidsByDir = new Map();
   const realNorm = normalizePath(realUserDataDir);
   const launchersNorm = launcherBaseDir
     ? `${normalizePath(launcherBaseDir)}/launchers/`
@@ -76,52 +76,52 @@ export function classifyChromeProcesses(processes, { realUserDataDir, launcherBa
       // Recover the original-case profile dir from the raw flag value.
       const rawDir = String(uddRaw).replace(/[\\/]+$/, "").split(/[\\/]/).pop();
       if (PROFILE_DIR_RE.test(rawDir) && !dir.includes("/")) {
-        if (!automationPidsByDir.has(rawDir)) automationPidsByDir.set(rawDir, []);
-        automationPidsByDir.get(rawDir).push(pid);
+        if (!launcherPidsByDir.has(rawDir)) launcherPidsByDir.set(rawDir, []);
+        launcherPidsByDir.get(rawDir).push(pid);
       }
     }
     // Any other --user-data-dir: not ours, never touched.
   }
-  return { mainBrowserPids, mainCmdlineProfileDirs, automationPidsByDir };
+  return { mainBrowserPids, mainCmdlineProfileDirs, launcherPidsByDir };
 }
 
 /**
  * Decide how (or whether) a profile may be closed.
  *  profileDir:      the one profile the user asked to close
- *  automationOpen:  its isolated automation Chrome is running
+ *  launcherOpen:  its isolated Connect Chrome is running
  *  mainOpenDirs:    profile dirs detected with open windows in main Chrome
  *  mainBrowserPids: PIDs of the main Chrome browser process
- *  agentRunning:    an agent run is active/queued on this profile
+ *  busyRunning:    Connect is active on this profile
  * Returns { action, reason, ... } where action is one of
  * "cdp-close" | "graceful-main-close" | "window-close" | "refuse".
- * Refusal is only for agent-running or not-detected-open; every open
+ * Refusal is only for connect-running or not-detected-open; every open
  * profile has a close path.
  */
 export function planClose({
   profileDir,
-  automationOpen = false,
+  launcherOpen = false,
   mainOpenDirs = [],
   mainBrowserPids = [],
   mainLaunchedForDir = false,
-  agentRunning = false,
+  busyRunning = false,
 } = {}) {
-  if (agentRunning) {
+  if (busyRunning) {
     return {
       action: "refuse",
-      code: "agent-running",
-      reason: "Agent is running on this profile — stop the run before closing it.",
+      code: "connect-running",
+      reason: "Connect is running on this profile — stop Connect before closing it.",
     };
   }
   const mainOpen = mainOpenDirs.includes(profileDir);
-  if (!automationOpen && !mainOpen) {
+  if (!launcherOpen && !mainOpen) {
     return {
       action: "refuse",
       code: "not-open",
       reason: "Profile is not detected open (it may still be starting — wait a few seconds and retry).",
     };
   }
-  if (automationOpen) {
-    // Close only the automation instance. If the profile is ALSO open
+  if (launcherOpen) {
+    // Close only the Connect instance. If the profile is ALSO open
     // in main Chrome, that window stays; the caller reports it.
     return { action: "cdp-close", code: "automation", alsoMainOpen: mainOpen };
   }
@@ -160,13 +160,13 @@ export function mainLaunchedFor(classified, profileDir) {
 /** Close button label/state for a profile row. Enabled for every
  * detected-open profile except while an agent run is active on it or
  * a close is already in flight. */
-export function closeButtonState({ isOpen = false, isClosing = false, agentRunning = false, hint = "" } = {}) {
+export function closeButtonState({ isOpen = false, isClosing = false, busyRunning = false, hint = "" } = {}) {
   if (isClosing) return { text: "Closing…", disabled: true, title: hint };
   if (!isOpen) return { text: "Close", disabled: true, title: "Profile is not open" };
-  if (agentRunning) {
+  if (busyRunning) {
     return {
       text: "Close", disabled: true,
-      title: "Agent is running on this profile — stop the run before closing it",
+      title: "Connect is running on this profile — stop Connect before closing it",
     };
   }
   return { text: "Close", disabled: false, title: hint || "Close this profile's Chrome window (other profiles untouched)" };

@@ -18,7 +18,7 @@ test("classify: exact launcher matching, Profile 2 never matches Profile 20", ()
     { pid: 100, commandLine: chrome(`--user-data-dir="${REAL}" --profile-directory="Profile 1"`) },
     { pid: 200, commandLine: chrome(`--user-data-dir="${BASE}\\launchers\\Profile 2" --profile-directory="Profile 2"`) },
     { pid: 300, commandLine: chrome(`--user-data-dir="${BASE}\\launchers\\Profile 20" --profile-directory="Profile 20"`) },
-    // renderer child of the automation instance: ignored
+    // renderer child of the Connect instance: ignored
     { pid: 201, commandLine: chrome(`--type=renderer --user-data-dir="${BASE}\\launchers\\Profile 2"`) },
     // some other Chrome user-data-dir: not ours, ignored
     { pid: 400, commandLine: chrome(`--user-data-dir="C:\\tmp\\other" --profile-directory="Profile 2"`) },
@@ -26,21 +26,21 @@ test("classify: exact launcher matching, Profile 2 never matches Profile 20", ()
     { pid: 101, commandLine: chrome(`--profile-directory=Default`) },
     { pid: 500, commandLine: "notepad.exe --user-data-dir=\"x\"" },
   ];
-  const { mainBrowserPids, automationPidsByDir } = classifyChromeProcesses(
+  const { mainBrowserPids, launcherPidsByDir } = classifyChromeProcesses(
     processes, { realUserDataDir: REAL, launcherBaseDir: BASE }
   );
   assert.deepEqual(mainBrowserPids.sort(), [100, 101]);
-  assert.deepEqual(automationPidsByDir.get("Profile 2"), [200]);
-  assert.deepEqual(automationPidsByDir.get("Profile 20"), [300]);
+  assert.deepEqual(launcherPidsByDir.get("Profile 2"), [200]);
+  assert.deepEqual(launcherPidsByDir.get("Profile 20"), [300]);
 });
 
-test("planClose: only when open; agent-running guard wins", () => {
+test("planClose: only when open; connect-running guard wins", () => {
   assert.equal(planClose({ profileDir: "Profile 2" }).code, "not-open");
   const running = planClose({
-    profileDir: "Profile 2", automationOpen: true, agentRunning: true,
+    profileDir: "Profile 2", launcherOpen: true, busyRunning: true,
   });
   assert.equal(running.action, "refuse");
-  assert.equal(running.code, "agent-running");
+  assert.equal(running.code, "connect-running");
 });
 
 test("planClose: shared main Chrome closes by window, sole profile gracefully", () => {
@@ -81,7 +81,7 @@ test("planClose: shared main Chrome closes by window, sole profile gracefully", 
   assert.equal(notLaunchedFor.action, "window-close");
 
   const automation = planClose({
-    profileDir: "Profile 2", automationOpen: true,
+    profileDir: "Profile 2", launcherOpen: true,
     mainOpenDirs: ["Profile 2", "Profile 5"], mainBrowserPids: [100],
   });
   assert.equal(automation.action, "cdp-close");
@@ -93,7 +93,7 @@ test("closeButtonState: enabled for every open profile, agent run aside", () => 
   // Open in shared main Chrome: enabled (regression: all buttons were
   // disabled in exactly this, the normal, case).
   assert.equal(closeButtonState({ isOpen: true }).disabled, false);
-  assert.equal(closeButtonState({ isOpen: true, agentRunning: true }).disabled, true);
+  assert.equal(closeButtonState({ isOpen: true, busyRunning: true }).disabled, true);
   assert.equal(closeButtonState({ isClosing: true }).text, "Closing…");
 });
 
@@ -347,10 +347,10 @@ test("closeProfile: agent running refuses before any signal", async () => {
   });
   const res = await closeProfile({
     profileDir: "Profile 2", realUserDataDir: REAL, launcherBaseDir: BASE,
-    agentRunning: true, deps, verifyTimeoutMs: 20, pollMs: 1,
+    busyRunning: true, deps, verifyTimeoutMs: 20, pollMs: 1,
   });
   assert.equal(res.ok, false);
-  assert.equal(res.code, "agent-running");
+  assert.equal(res.code, "connect-running");
   assert.deepEqual(state.terminated, []);
   assert.equal(state.cdpCalls, 0);
 });

@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
   parseLastActiveProfiles,
   parseProfileDirsFromCommandLines,
@@ -157,60 +157,6 @@ function readInfoCache(userDataDir) {
   }
 }
 
-/** True if a Chrome instance appears to be running with this User Data dir. */
-export function isChromeRunning(userDataDir = chromeUserDataDir()) {
-  // Ask the OS directly — the SingletonLock file is unreliable on Windows.
-  try {
-    if (process.platform === "win32") {
-      const out = execFileSync(
-        "tasklist",
-        ["/FI", "IMAGENAME eq chrome.exe", "/NH"],
-        { encoding: "utf8", windowsHide: true }
-      );
-      return /chrome\.exe/i.test(out);
-    }
-    execFileSync("pgrep", ["-f", "Google Chrome|chrome|chromium"], {
-      stdio: "ignore",
-    });
-    return true;
-  } catch {
-    return fs.existsSync(path.join(userDataDir, "SingletonLock"));
-  }
-}
-
-/**
- * Close all Chrome windows. Needed before automation: if Chrome is already
- * running with the same User Data dir, a new launch just forwards to that
- * instance (opens a blank tab) and exits, so Stagehand can't attach.
- * Graceful close first (lets Chrome save session), force-kill as fallback.
- */
-export async function closeChrome(log = () => {}) {
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  if (!isChromeRunning()) return true;
-  log("Closing Chrome so the profile can be launched under automation…");
-  try {
-    if (process.platform === "win32") {
-      execFileSync("taskkill", ["/IM", "chrome.exe"], { windowsHide: true });
-    } else {
-      execFileSync("pkill", ["-f", "Google Chrome|chrome|chromium"]);
-    }
-  } catch {}
-  for (let i = 0; i < 10 && isChromeRunning(); i++) await sleep(500);
-  if (isChromeRunning()) {
-    try {
-      if (process.platform === "win32") {
-        execFileSync("taskkill", ["/IM", "chrome.exe", "/F"], { windowsHide: true });
-      } else {
-        execFileSync("pkill", ["-9", "-f", "Google Chrome|chrome|chromium"]);
-      }
-    } catch {}
-    for (let i = 0; i < 10 && isChromeRunning(); i++) await sleep(500);
-  }
-  const closed = !isChromeRunning();
-  log(closed ? "Chrome closed." : "Chrome is still running — close it manually and retry.");
-  return closed;
-}
-
 /**
  * Prepare an isolated "User Data" folder for launching ONE profile without
  * touching the user's main Chrome instance or other profiles.
@@ -223,7 +169,7 @@ export async function closeChrome(log = () => {}) {
  *     <profileDir> -> junction/symlink to the real profile folder
  * The profile's actual files (cookies, extensions, settings) are shared,
  * so logins persist in the real profile. Other profiles are untouched.
- * Caveat: don't open the same profile manually while automation runs it.
+ * Caveat: don't open the same profile manually while Connect runs it.
  */
 export function prepareIsolatedUserDataDir(realUserDataDir, profileDir, baseDir) {
   const launcherDir = path.join(baseDir, "launchers", profileDir);
@@ -248,47 +194,6 @@ export function prepareIsolatedUserDataDir(realUserDataDir, profileDir, baseDir)
     fs.symlinkSync(targetPath, linkPath, "junction");
   }
   return launcherDir;
-}
-
-/** Running Chrome processes as [{ pid, commandLine }] (best effort). */
-export function chromeProcesses() {
-  try {
-    if (process.platform === "win32") {
-      const out = execFileSync(
-        "powershell.exe",
-        [
-          "-NoProfile", "-NonInteractive", "-Command",
-          "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | " +
-            "Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress",
-        ],
-        { encoding: "utf8", windowsHide: true, timeout: 15000 }
-      ).trim();
-      return parseChromeProcessesJson(out);
-    }
-    const out = execFileSync("ps", ["-ax", "-o", "pid=,command="], {
-      encoding: "utf8",
-      timeout: 15000,
-    });
-    return parseChromeProcessesPs(out);
-  } catch {
-    return [];
-  }
-}
-
-function parseChromeProcessesJson(out) {
-  if (!out?.trim()) return [];
-  const parsed = JSON.parse(out);
-  return (Array.isArray(parsed) ? parsed : [parsed])
-    .filter((p) => p && p.CommandLine)
-    .map((p) => ({ pid: p.ProcessId, commandLine: p.CommandLine }));
-}
-
-function parseChromeProcessesPs(out) {
-  return out
-    .split(/\r?\n/)
-    .map((l) => l.match(/^\s*(\d+)\s+(.*)$/))
-    .filter((m) => m && /chrome|chromium/i.test(m[2]))
-    .map((m) => ({ pid: Number(m[1]), commandLine: m[2] }));
 }
 
 /**
@@ -316,31 +221,6 @@ export async function chromeProcessesAsync({ timeoutMs = 8000, run = runCommand 
   }
 }
 
-/**
- * Signal ONE Chrome process by PID. Graceful = taskkill without /F
- * (WM_CLOSE, lets Chrome save its session) / SIGTERM. Force is only
- * for an automation instance already matched to one profile.
- * Never signals by image name.
- */
-export function terminateChromePid(pid, { force = false } = {}) {
-  const n = Number(pid);
-  if (!Number.isInteger(n) || n <= 0) return false;
-  try {
-    if (process.platform === "win32") {
-      execFileSync(
-        "taskkill",
-        force ? ["/PID", String(n), "/F"] : ["/PID", String(n)],
-        { windowsHide: true, timeout: 10000 }
-      );
-    } else {
-      process.kill(n, force ? "SIGKILL" : "SIGTERM");
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** Async terminateChromePid(): same PID-only signalling, no main-process block. */
 export async function terminateChromePidAsync(pid, { force = false, timeoutMs = 8000, run = runCommand } = {}) {
   const n = Number(pid);
@@ -359,74 +239,6 @@ export async function terminateChromePidAsync(pid, { force = false, timeoutMs = 
   } catch {
     return false;
   }
-}
-
-/**
- * Kill ONLY the automation Chrome instance for one profile's launcher dir.
- * Used to clear a stuck launch so a retry can start clean. Matching is
- * exact on --user-data-dir (classifyChromeProcesses): a substring match
- * would also hit e.g. "launchers/Profile 20" when clearing "Profile 2".
- * Never touches the user's main Chrome or other profiles.
- */
-export function killLauncherChrome(launcherDir, log = () => {}) {
-  try {
-    const profileDir = path.basename(launcherDir);
-    const launcherBaseDir = path.dirname(path.dirname(launcherDir));
-    const { automationPidsByDir } = classifyChromeProcesses(chromeProcesses(), {
-      realUserDataDir: chromeUserDataDir(),
-      launcherBaseDir,
-    });
-    const pids = automationPidsByDir.get(profileDir) || [];
-    let n = 0;
-    for (const pid of pids) if (terminateChromePid(pid, { force: true })) n += 1;
-    if (n) log(`Cleared ${n} stuck automation Chrome process(es) for this profile.`);
-    return n;
-  } catch {
-    return 0;
-  }
-}
-
-/** Command lines of running Chrome processes (best effort, [] on failure). */
-export function chromeCommandLines() {
-  try {
-    if (process.platform === "win32") {
-      const out = execFileSync(
-        "powershell.exe",
-        [
-          "-NoProfile", "-NonInteractive", "-Command",
-          "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | ForEach-Object { $_.CommandLine }",
-        ],
-        { encoding: "utf8", windowsHide: true, timeout: 15000 }
-      );
-      return out.split(/\r?\n/).filter(Boolean);
-    }
-    const out = execFileSync("ps", ["-ax", "-o", "command="], {
-      encoding: "utf8",
-      timeout: 15000,
-    });
-    return out.split(/\r?\n/).filter((l) => /chrome|chromium/i.test(l));
-  } catch {
-    return [];
-  }
-}
-
-/**
- * Detect which profiles currently have an open Chrome window, from
- * Local State (profile.last_active_profiles) plus browser-process
- * command lines. Read-only: never closes or touches any profile.
- * Returns { detected: [dir...], chromeRunning: boolean }.
- */
-export function detectOpenProfiles(userDataDir = chromeUserDataDir(), knownLines = null) {
-  const detected = new Set();
-  try {
-    const raw = fs.readFileSync(path.join(userDataDir, "Local State"), "utf8");
-    for (const dir of parseLastActiveProfiles(raw)) detected.add(dir);
-  } catch {}
-  const lines = knownLines || chromeCommandLines();
-  for (const dir of parseProfileDirsFromCommandLines(lines, userDataDir)) {
-    detected.add(dir);
-  }
-  return { detected: [...detected], chromeRunning: isChromeRunning(userDataDir) };
 }
 
 /**

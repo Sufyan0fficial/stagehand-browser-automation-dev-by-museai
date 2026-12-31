@@ -1,16 +1,11 @@
-// Chrome profile portal + AI task agent.
-// Profiles: Open (disabled "Opened" while open), Close (only that
-// profile's window; enabled whenever it is open, agent run aside),
-// Remove (portal-only), Removed tab + Recover. Agent: global instruction, optional per-profile
-// instruction (wins over global), per-profile location / primary
-// location / note fields, Run Agent with live log, stop/resume. No approval prompts — assigned task has full approval.
+// Chrome profile portal: Open (disabled "Opened" while open), Close
+// (only that profile's window; enabled whenever it is open, Connect
+// aside), Batch Open/Close, Remove (portal-only), Removed tab +
+// Recover, per-profile location / primary location / note fields.
 let profiles = [];
 let removedProfiles = [];
 let tab = "profiles";
-let agentRunningDir = null;
-let agentRunningDirs = [];
-let agentQueuedDirs = [];
-let agentPaused = false;
+let connectingDirs = [];
 const openingDirs = new Set();
 const closingDirs = new Set();
 // Batch selection: module-level Set so polling refreshes / re-renders
@@ -26,7 +21,7 @@ const $ = (id) => document.getElementById(id);
 const listEl = $("list"), metaEl = $("meta"), searchEl = $("search");
 const tabProfiles = $("tab-profiles"), tabRemoved = $("tab-removed");
 const removedCountEl = $("removed-count");
-const logEl = $("agent-log");
+const logEl = $("app-log");
 
 function el(tag, cls, text) {
   const n = document.createElement(tag);
@@ -113,11 +108,6 @@ function fieldsSummary(p) {
   if (f.location) bits.push(`📍 ${f.location}${f.primaryLocation ? " (primary)" : ""}`);
   else if (f.primaryLocation) bits.push("📍 primary location");
   if (f.note) bits.push(f.note);
-  bits.push(
-    p.instructionSource === "profile" ? "Instruction: per-profile"
-    : p.instructionSource === "global" ? "Instruction: global"
-    : "Instruction: none set"
-  );
   return bits.join(" · ");
 }
 
@@ -135,10 +125,6 @@ function editPanel(p) {
   const note = document.createElement("input");
   note.type = "text"; note.placeholder = "Note";
   note.value = f.note || "";
-  const instr = document.createElement("textarea");
-  instr.rows = 3;
-  instr.placeholder = "Per-profile instruction (optional — overrides global for this profile)";
-  instr.value = f.instruction || "";
 
   const save = el("button", "open", "Save");
   const status = el("span", "muted small");
@@ -149,7 +135,6 @@ function editPanel(p) {
         location: loc.value,
         primaryLocation: primary.checked,
         note: note.value,
-        instruction: instr.value,
       },
     });
     status.textContent = "Saved ✓";
@@ -160,7 +145,7 @@ function editPanel(p) {
   row1.append(loc, primaryWrap);
   const row2 = el("div", "settings-row");
   row2.append(note, save, status);
-  panel.append(row1, row2, instr);
+  panel.append(row1, row2);
   return panel;
 }
 
@@ -217,7 +202,7 @@ function profileRow(p) {
     };
 
     // Close: enabled for every detected-open profile except while its
-    // agent runs (main decides closeable; the hint explains the method,
+    // Connect runs (main decides closeable; the hint explains the method,
     // e.g. closing only this profile's window in shared main Chrome).
     const closeBtn = el("button", "close-profile");
     closeBtn.dataset.dir = p.dir;
@@ -264,25 +249,7 @@ function profileRow(p) {
       }
     };
 
-    const runBtn = el("button", "agent",
-      agentRunningDir === p.dir ? "Agent Running…" : "Run Agent");
-    runBtn.disabled = agentRunningDir === p.dir;
-    runBtn.title = "Run the AI agent in this profile with its instruction";
-    runBtn.onclick = async () => {
-      logEl.textContent = "";
-      appendLog(`▶ Agent starting on ${p.name} (${p.dir})`);
-      $("agent-controls").classList.remove("hidden");
-      $("agent-status").textContent = `Running on ${p.name}…`;
-      const res = await window.api.runAgent({ profileDir: p.dir });
-      if (!res.ok && res.error) appendLog(`✗ ${res.error}`);
-      $("agent-controls").classList.add("hidden");
-      lastSignature = "";
-      await refresh();
-    };
-
-    const editBtn = el("button", "remove",
-      expandedDirs.has(p.dir) ? "Done" : "Edit");
-    editBtn.title = "Location, primary location, note, per-profile instruction";
+    editBtn.title = "Location, primary location, note";
     editBtn.onclick = () => {
       expandedDirs.has(p.dir) ? expandedDirs.delete(p.dir) : expandedDirs.add(p.dir);
       render();
@@ -296,7 +263,7 @@ function profileRow(p) {
       await refresh();
     };
 
-    row.append(openBtn, closeBtn, runBtn, editBtn, removeBtn);
+    row.append(openBtn, closeBtn, editBtn, removeBtn);
     wrap.append(row);
     if (expandedDirs.has(p.dir)) wrap.append(editPanel(p));
   } else {
@@ -312,81 +279,6 @@ function profileRow(p) {
   }
   return wrap;
 }
-
-function renderHistory(history) {
-  const wrap = $("history");
-  wrap.innerHTML = "";
-  if (!history?.length) { wrap.append(el("p", "muted small", "No runs yet.")); return; }
-  for (const h of history) {
-    const item = el("div", "history-item");
-    item.append(el("div", "small",
-      `${new Date(h.at).toLocaleString()} · ${h.profileName} · ${h.status} · ${h.source} instruction`));
-    if (h.summary) item.append(el("div", "muted small", h.summary));
-    if (h.usage) item.append(el("div", "muted small",
-      `API calls: ${h.usage.calls} · Tier0 free actions: ${h.usage.tier0Actions}`));
-    if (h.output) {
-      const pre = el("pre", "log", h.output);
-      item.append(pre);
-    }
-    wrap.append(item);
-  }
-}
-
-
-function renderWorkflows(workflows, stats) {
-  const wrap = $("workflows");
-  if (!wrap) return;
-  $("cache-stats").textContent = stats
-    ? `locator cache: ${stats.total} (${stats.confirmed} confirmed, ${stats.trial} trial)`
-    : "";
-  wrap.innerHTML = "";
-  if (!workflows?.length) {
-    wrap.append(el("p", "muted small", "No workflows yet — pehla successful task auto-record ho jayega."));
-    return;
-  }
-  for (const w of workflows) {
-    const item = el("div", "history-item");
-    item.append(el("div", "small",
-      `${w.name} · ${w.actions} actions · replays: ${w.replays}` +
-      (w.variables?.length ? ` · variables: ${w.variables.join(", ")}` : "")));
-    const row = el("div", "settings-row");
-    const sel = document.createElement("select");
-    for (const p of profiles) {
-      const o = document.createElement("option");
-      o.value = p.dir; o.textContent = p.name;
-      sel.append(o);
-    }
-    const vars = document.createElement("input");
-    vars.type = "text"; vars.placeholder = 'variables JSON (optional)';
-    const replay = el("button", "agent", "Replay (0 AI)");
-    replay.onclick = async () => {
-      let variables = {};
-      try { variables = vars.value.trim() ? JSON.parse(vars.value) : {}; }
-      catch { appendLog("✗ Variables JSON invalid hai."); return; }
-      logEl.textContent = "";
-      appendLog(`▶ Replaying "${w.name}" on ${sel.selectedOptions[0]?.textContent}…`);
-      $("agent-controls").classList.remove("hidden");
-      const res = await window.api.replayWorkflow(
-        { workflowId: w.id, profileDir: sel.value, variables });
-      if (!res.ok && res.error) appendLog(`✗ ${res.error}`);
-      $("agent-controls").classList.add("hidden");
-      lastSignature = ""; await refresh();
-    };
-    const del = el("button", "remove", "Delete");
-    del.onclick = async () => {
-      await window.api.deleteWorkflow({ workflowId: w.id });
-      lastSignature = ""; await refresh();
-    };
-    row.append(sel, vars, replay, del);
-    item.append(row);
-    wrap.append(item);
-  }
-}
-$("clear-cache").onclick = async () => {
-  await window.api.clearLocatorCache();
-  appendLog("Locator cache cleared (global).");
-  lastSignature = ""; await refresh();
-};
 
 function render() {
   tabProfiles.classList.toggle("active", tab === "profiles");
@@ -414,198 +306,28 @@ function render() {
 }
 
 
-// Gemini model dropdown: optgroups by category (free-friendly first),
-// plus a Custom option that reveals a free-text model id field.
-function buildModelDropdown(groups, selected) {
-  const sel = $("gemini-model");
-  sel.innerHTML = "";
-  const known = new Set();
-  for (const g of groups || []) {
-    const og = document.createElement("optgroup");
-    og.label = g.label;
-    for (const m of g.models) {
-      known.add(m.id);
-      const o = document.createElement("option");
-      o.value = m.id;
-      o.textContent = m.label;
-      og.append(o);
-    }
-    sel.append(og);
-  }
-  const custom = document.createElement("option");
-  custom.value = "__custom__";
-  custom.textContent = "Custom model id…";
-  sel.append(custom);
-  if (selected && known.has(selected)) {
-    sel.value = selected;
-    $("gemini-model-custom").classList.add("hidden");
-  } else if (selected) {
-    sel.value = "__custom__";
-    $("gemini-model-custom").value = selected;
-    $("gemini-model-custom").classList.remove("hidden");
-  }
-  updateModelHint();
-}
-// Warn when the selected model has low/no free quota (e.g. an old saved
-// gemini-2.5-flash-lite = only 20/day) and point to the 500/day models.
-function updateModelHint() {
-  const hint = $("model-hint");
-  if (!hint) return;
-  const model = selectedModel();
-  const lowQuota = ["gemini-2.5-flash-lite", "gemini-3-flash-preview",
-    "gemini-3.5-flash", "gemini-2.5-flash"];
-  const noQuota = ["gemini-2.0-flash", "gemini-2.0-flash-lite",
-    "gemini-3.1-pro-preview", "gemini-2.5-pro"];
-  if (lowQuota.includes(model)) {
-    hint.innerHTML = `⚠ <b>${model}</b> ki free quota sirf <b>~20 requests/day</b> hai — agent ek task mein hi khatam kar sakta hai. Free key ke liye <b>gemini-3.5-flash-lite</b> (500/day) select karke Save karo.`;
-  } else if (noQuota.includes(model)) {
-    hint.innerHTML = `⚠ <b>${model}</b> ka free quota <b>0/day</b> hai (paid only) — free key par 429 error ayega. <b>gemini-3.5-flash-lite</b> (500/day free) select karke Save karo.`;
-  } else {
-    hint.innerHTML = `Free API key par <b>gemini-3.5-flash-lite</b> ya <b>gemini-3.1-flash-lite</b> rakho — dono ki free quota <b>500 requests/day</b> hai. Purana gemini-2.5-flash-lite sirf 20/day hai. Agent har step par 2+ API calls karta hai. Exact limit AI Studio ke rate-limit page par dikhti hai (reset dopahar ~1 baje PKT).`;
-  }
-}
-function selectedModel() {
-  const sel = $("gemini-model");
-  return sel.value === "__custom__"
-    ? $("gemini-model-custom").value.trim()
-    : sel.value;
-}
-$("gemini-model").onchange = () => {
-  $("gemini-model-custom").classList.toggle(
-    "hidden", $("gemini-model").value !== "__custom__");
-  updateModelHint();
-};
-
-
-// Saved Gemini keys: masked only (Key #n ••••last4), add/remove.
-// Plaintext never reaches the renderer.
-let geminiKeys = [];
-function renderKeys() {
-  const wrap = $("gemini-keys");
-  wrap.innerHTML = "";
-  if (!geminiKeys.length) {
-    wrap.append(el("p", "muted small", "No Gemini API key saved yet — neeche add karo."));
-    return;
-  }
-  for (const k of geminiKeys) {
-    const row = el("div", "settings-row");
-    row.append(el("span", "small", `🔑 Key #${k.n}  ••••${k.hint}`));
-    const rm = el("button", "remove", "Remove");
-    rm.onclick = async () => {
-      const res = await window.api.removeGeminiKey({ id: k.id });
-      geminiKeys = res.geminiKeys || [];
-      renderKeys();
-    };
-    row.append(rm);
-    wrap.append(row);
-  }
-}
-$("add-gemini-key").onclick = async () => {
-  const v = $("gemini-key").value.trim();
-  if (!v) return;
-  const res = await window.api.addGeminiKey({ apiKey: v });
-  $("gemini-key").value = "";
-  geminiKeys = res.geminiKeys || [];
-  renderKeys();
-  $("agent-settings-status").textContent = res.added
-    ? `Key #${geminiKeys.length} saved ✓ (encrypted)` : "Ye key pehle se saved hai";
-};
-
 let lastSignature = "";
-let settingsLoaded = false;
 async function refresh() {
   const state = await window.api.getState();
   profiles = state.profiles;
   removedProfiles = state.removedProfiles;
-  // Selection survives refreshes; only drop dirs no longer listed
-  // (removed profiles are excluded from batch).
+  connectingDirs = state.connectingDirs || [];
   const listedDirs = new Set(profiles.map((p) => p.dir));
   for (const dir of [...selectedDirs]) {
     if (!listedDirs.has(dir)) selectedDirs.delete(dir);
   }
-  agentRunningDir = state.agentRunningDir;
-  agentRunningDirs = state.agentRunningDirs || [];
-  agentQueuedDirs = state.agentQueuedDirs || [];
-  if (!settingsLoaded) {
-    settingsLoaded = true;
-    $("global-instruction").value = state.globalInstruction || "";
-    buildModelDropdown(state.geminiModelGroups, state.geminiModel || "gemini-3.5-flash-lite");
-    $("agent-max-steps").value = state.agentMaxSteps ?? 100;
-    updateMaxStepsWarning();
-    geminiKeys = state.geminiKeys || [];
-    renderKeys();
-    $("agent-settings-status").textContent = state.hasGeminiKey
-      ? `${geminiKeys.length} Gemini key(s) saved ✓` : "No Gemini key saved yet";
-  }
-  if (JSON.stringify(state.geminiKeys || []) !== JSON.stringify(geminiKeys)) {
-    geminiKeys = state.geminiKeys || [];
-    renderKeys();
-  }
-  renderHistory(state.runHistory);
-  renderWorkflows(state.workflows, state.cacheStats);
   const signature = JSON.stringify(
     [...profiles, ...removedProfiles].map((p) =>
-      [p.dir, p.name, !!p.open, p.openKind, !!p.closeable, p.fields,
-       p.instructionSource, agentRunningDir, agentRunningDirs, agentQueuedDirs])
+      [p.dir, p.name, !!p.open, p.openKind, !!p.closeable, p.fields, connectingDirs])
   );
-  // Don't re-render while user is editing a panel (would lose typing).
-  const editing = document.activeElement?.closest?.(".edit-panel, #agent-panel");
+  const editing = document.activeElement?.closest?.(".edit-panel");
   if (signature !== lastSignature && !editing) {
     lastSignature = signature;
     render();
   }
 }
 
-function updateMaxStepsWarning() {
-  $("max-steps-warning").classList.toggle(
-    "hidden", Number($("agent-max-steps").value) !== 0);
-}
-$("agent-max-steps").addEventListener("input", updateMaxStepsWarning);
-
-$("save-agent-settings").onclick = async () => {
-  await window.api.saveGlobalInstruction({
-    instruction: $("global-instruction").value,
-  });
-  const res = await window.api.saveGeminiSettings({
-    model: selectedModel(),
-    maxSteps: Number($("agent-max-steps").value),
-  });
-  geminiKeys = res.geminiKeys || geminiKeys;
-  renderKeys();
-  if (res.agentMaxSteps !== undefined) {
-    $("agent-max-steps").value = res.agentMaxSteps;
-    updateMaxStepsWarning();
-  }
-  $("agent-settings-status").textContent = res.hasGeminiKey
-    ? `Saved ✓ (max steps: ${res.agentMaxSteps === 0 ? "unlimited" : res.agentMaxSteps})`
-    : "Saved — but no Gemini key yet (Add Key se add karo)";
-  lastSignature = "";
-  await refresh();
-};
-
-$("stop-agent").onclick = () => window.api.stopAgent();
-$("resume-agent").onclick = async () => {
-  await window.api.resumeAgent();
-  $("resume-agent").classList.add("hidden");
-  agentPaused = false;
-};
-
-window.api.onAgentLog(({ line }) => appendLog(line));
-window.api.onAgentState(({ state }) => {
-  agentPaused = state === "paused";
-  $("resume-agent").classList.toggle("hidden", !agentPaused);
-  $("agent-status").textContent =
-    state === "paused" ? "Paused — do the manual step in Chrome, then Resume."
-    : state === "running" ? "Running…" : "";
-});
-
-window.api.onAgentDone((r) => {
-  appendLog(`■ ${r.status}${r.summary ? ": " + r.summary : ""}`);
-  if (r.output) appendLog(`Output:\n${r.output}`);
-  $("agent-controls").classList.add("hidden");
-  lastSignature = "";
-  refresh();
-});
+window.api.onLog(({ line }) => appendLog(line));
 
 $("batch-select-all").onclick = () => {
   // Respects the current search filter: only shown profiles.

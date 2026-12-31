@@ -56,7 +56,7 @@ export function createCloseCoordinator() {
 }
 
 /**
- * Graceful CDP Browser.close for an automation instance, via the
+ * Graceful CDP Browser.close for an Connect instance, via the
  * DevToolsActivePort file in its launcher dir. Returns true if the
  * command was delivered; the caller verifies the process actually exits.
  */
@@ -116,7 +116,7 @@ export async function closeProfile({
   allProfiles = [],
   realUserDataDir,
   launcherBaseDir,
-  agentRunning = false,
+  busyRunning = false,
   assumeMainOpen = false,
   deps,
   verifyTimeoutMs = 10000,
@@ -188,8 +188,8 @@ export async function closeProfile({
 
   const classify = async () =>
     classifyChromeProcesses(await getProcesses(), { realUserDataDir, launcherBaseDir });
-  const automationPids = async () =>
-    (await classify()).automationPidsByDir.get(profileDir) || [];
+  const launcherPids = async () =>
+    (await classify()).launcherPidsByDir.get(profileDir) || [];
   const mainOpenDirs = async () => {
     const dirs = await detectMainOpenDirs();
     // assumeMainOpen: opened from the portal moments ago, detection
@@ -214,11 +214,11 @@ export async function closeProfile({
     const first = await bounded("checking what's open", classify);
     const plan = planClose({
       profileDir,
-      automationOpen: (first.automationPidsByDir.get(profileDir) || []).length > 0,
+      launcherOpen: (first.launcherPidsByDir.get(profileDir) || []).length > 0,
       mainOpenDirs: await bounded("checking what's open", mainOpenDirs),
       mainBrowserPids: first.mainBrowserPids,
       mainLaunchedForDir: mainLaunchedFor(first, profileDir),
-      agentRunning,
+      busyRunning,
     });
 
     if (plan.action === "refuse") {
@@ -346,36 +346,36 @@ export async function closeProfile({
     }
 
     if (plan.action === "cdp-close") {
-      let method = "CDP Browser.close (automation instance)";
-      setStage("closing automation instance",
-        `Closing automation Chrome for ${profileDir} via CDP Browser.close (launcher dir: ${launcherDir})…`);
+      let method = "CDP Browser.close (Connect instance)";
+      setStage("closing Connect instance",
+        `Closing Connect Chrome for ${profileDir} via CDP Browser.close (launcher dir: ${launcherDir})…`);
       try {
-        await bounded("closing automation instance", () => cdpClose(launcherDir));
+        await bounded("closing Connect instance", () => cdpClose(launcherDir));
       } catch (e) {
         if (e instanceof CloseTimeout) throw e;
         log(`CDP Browser.close failed (${e.message}); will verify, then fall back if still running.`);
       }
-      setStage("verifying closed", `Verifying automation instance for ${profileDir} exited…`);
-      if (!(await waitFor("verifying closed", async () => (await automationPids()).length === 0, verifyTimeoutMs))) {
+      setStage("verifying closed", `Verifying Connect instance for ${profileDir} exited…`);
+      if (!(await waitFor("verifying closed", async () => (await launcherPids()).length === 0, verifyTimeoutMs))) {
         // Fallback: terminate ONLY PIDs still exactly matching this
         // profile's launcher dir (re-classified right now).
-        const pids = await bounded("checking what's open", automationPids);
+        const pids = await bounded("checking what's open", launcherPids);
         method = `terminate automation PID(s) ${pids.join(", ")} (exact launcher-dir match)`;
-        setStage("terminating automation instance",
+        setStage("terminating Connect instance",
           `Automation Chrome still running; terminating only its own PID(s) ${pids.join(", ")} (matched by exact launcher dir). No other profile is touched.`);
         for (const pid of pids) {
           // Re-verify the PID still belongs to this launcher instance
           // immediately before signalling (guards PID reuse).
-          if ((await bounded("checking what's open", automationPids)).includes(pid)) {
-            await bounded("terminating automation instance", () =>
+          if ((await bounded("checking what's open", launcherPids)).includes(pid)) {
+            await bounded("terminating Connect instance", () =>
               terminatePid(pid, { force: true })
             );
           } else {
             log(`PID ${pid} no longer matches this profile's launcher dir — not signalling it.`);
           }
         }
-        setStage("verifying closed", `Verifying automation instance for ${profileDir} exited…`);
-        if (!(await waitFor("verifying closed", async () => (await automationPids()).length === 0, verifyTimeoutMs))) {
+        setStage("verifying closed", `Verifying Connect instance for ${profileDir} exited…`);
+        if (!(await waitFor("verifying closed", async () => (await launcherPids()).length === 0, verifyTimeoutMs))) {
           const msg = `Automation Chrome for ${profileDir} is still running after CDP close and targeted termination. Close its window manually.`;
           log(`✗ Close FAILED: ${msg}`);
           return { ok: false, method, message: msg };
@@ -385,13 +385,13 @@ export async function closeProfile({
       if (stillMainOpen) {
         // Also open in normal Chrome: close that window too — the user
         // asked to close the profile, not half of it.
-        log(`Automation instance for ${profileDir} closed and verified. This profile is also open in your normal Chrome; closing that window too.`);
+        log(`Connect instance for ${profileDir} closed and verified. This profile is also open in your normal Chrome; closing that window too.`);
         const main = await windowClose();
         if (!main.ok) {
           return {
             ok: false,
             method: `${method} + ${main.method}`,
-            message: `Automation instance closed, but the normal-Chrome window did not: ${main.message}`,
+            message: `Connect instance closed, but the normal-Chrome window did not: ${main.message}`,
             stillMainOpen: true,
           };
         }
@@ -411,11 +411,11 @@ export async function closeProfile({
     const fresh = await bounded("checking what's open", classify);
     const recheck = planClose({
       profileDir,
-      automationOpen: (fresh.automationPidsByDir.get(profileDir) || []).length > 0,
+      launcherOpen: (fresh.launcherPidsByDir.get(profileDir) || []).length > 0,
       mainOpenDirs: await bounded("checking what's open", mainOpenDirs),
       mainBrowserPids: fresh.mainBrowserPids,
       mainLaunchedForDir: mainLaunchedFor(fresh, profileDir),
-      agentRunning,
+      busyRunning,
     });
     if (recheck.action !== "graceful-main-close" || recheck.pid !== plan.pid) {
       const msg = `State changed before closing (${recheck.code || recheck.action}); nothing was closed. Retry if still wanted.`;

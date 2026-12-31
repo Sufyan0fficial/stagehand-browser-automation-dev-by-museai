@@ -13,7 +13,7 @@
 // every selected profile's window(s) in that pass with the same
 // exact-match logic as single close (matchChromeWindows), WM_CLOSE
 // all matched handles in one call, then ONE verification polling
-// loop for all of them. Automation instances close via CDP as in
+// loop for all of them. Connect instances close via CDP as in
 // single close. Scope isolation is unchanged: only selected
 // profiles' windows/processes are touched, the shared main Chrome
 // process is never signalled, unidentified = nothing closes for
@@ -150,14 +150,14 @@ export async function batchOpen({
  * deps: getProcesses, detectMainOpenDirs, listChromeWindows,
  *       closeChromeWindows, cdpClose, terminatePid, log, onProgress,
  *       sleep, shouldStop, diagnostics {path, append}
- * agentRunningDirs: Set/array of dirs with an agent run active/queued.
+ * busyDirs: Set/array of dirs with an agent run active/queued.
  */
 export async function batchClose({
   profiles = [],
   allProfiles = [],
   realUserDataDir,
   launcherBaseDir,
-  agentRunningDirs = [],
+  busyDirs = [],
   deps,
   verifyTimeoutMs = 15000,
   pollMs = 1000,
@@ -168,7 +168,7 @@ export async function batchClose({
     kind: "close", closed: [], alreadyClosed: [], failed: [], skipped: [], notAttempted: [],
     diagnosticsPath: deps.diagnostics?.path || null,
   };
-  const agentRunning = new Set(agentRunningDirs);
+  const busyRunning = new Set(busyDirs);
   log(`Batch Close requested: ${profiles.length} selected profile(s): ${profiles.map(label).join(", ") || "none"}`);
   progress(`Batch Close: checking what's open…`);
 
@@ -177,19 +177,19 @@ export async function batchClose({
   const classified = await classify();
   const mainOpenDirs = new Set(await deps.detectMainOpenDirs());
 
-  const automationTargets = [];
+  const launcherTargets = [];
   const mainTargets = [];
   for (const p of profiles) {
-    const automationOpen = (classified.automationPidsByDir.get(p.dir) || []).length > 0;
+    const launcherOpen = (classified.launcherPidsByDir.get(p.dir) || []).length > 0;
     const mainOpen = mainOpenDirs.has(p.dir);
-    if (!automationOpen && !mainOpen) {
+    if (!launcherOpen && !mainOpen) {
       result.alreadyClosed.push(p.dir);
       log(`↷ ${label(p)} already closed — skipped.`);
-    } else if (agentRunning.has(p.dir)) {
-      result.skipped.push({ dir: p.dir, name: p.name, reason: "agent running on this profile" });
-      log(`↷ ${label(p)} skipped: agent is running on this profile — stop the run first.`);
+    } else if (busyRunning.has(p.dir)) {
+      result.skipped.push({ dir: p.dir, name: p.name, reason: "Connect running on this profile" });
+      log(`↷ ${label(p)} skipped: Connect is running on this profile — stop Connect first.`);
     } else {
-      if (automationOpen) automationTargets.push(p);
+      if (launcherOpen) launcherTargets.push(p);
       if (mainOpen) mainTargets.push(p);
     }
   }
@@ -201,11 +201,11 @@ export async function batchClose({
     log(`✗ ${label(p)}: ${reason}`);
   };
 
-  // --- Automation instances: CDP close each (fast, own process). ---
-  for (let i = 0; i < automationTargets.length; i++) {
-    const p = automationTargets[i];
+  // --- Connect instances: CDP close each (fast, own process). ---
+  for (let i = 0; i < launcherTargets.length; i++) {
+    const p = launcherTargets[i];
     if (deps.shouldStop?.()) {
-      const rest = automationTargets.slice(i)
+      const rest = launcherTargets.slice(i)
         .filter((x) => !closedDirs.has(x.dir));
       for (const x of rest) {
         if (!result.notAttempted.includes(x.dir)) result.notAttempted.push(x.dir);
@@ -217,30 +217,30 @@ export async function batchClose({
       log(`⏹ Batch Close stopped by user. Not attempted: ${result.notAttempted.join(", ")}`);
       return finishBatchClose(result, log, progress, finishDiagnostics);
     }
-    progress(`Closing automation instance for ${p.name} (${i + 1}/${automationTargets.length})…`);
+    progress(`Closing Connect instance for ${p.name} (${i + 1}/${launcherTargets.length})…`);
     const launcherDir = launcherDirFor(launcherBaseDir, p.dir);
-    log(`Closing automation Chrome for ${label(p)} via CDP Browser.close…`);
+    log(`Closing Connect Chrome for ${label(p)} via CDP Browser.close…`);
     try {
       await deps.cdpClose(launcherDir);
     } catch (e) {
       log(`CDP Browser.close for ${label(p)} failed (${e.message}); verifying, then targeted fallback if still running.`);
     }
-    const automationPids = async () =>
-      (await classify()).automationPidsByDir.get(p.dir) || [];
+    const launcherPids = async () =>
+      (await classify()).launcherPidsByDir.get(p.dir) || [];
     const waitGone = async () => {
       const deadline = Date.now() + verifyTimeoutMs;
       for (;;) {
-        if ((await automationPids()).length === 0) return true;
+        if ((await launcherPids()).length === 0) return true;
         if (Date.now() >= deadline) return false;
         await wait(pollMs);
       }
     };
     let gone = await waitGone();
     if (!gone) {
-      const pids = await automationPids();
+      const pids = await launcherPids();
       log(`Automation Chrome for ${label(p)} still running; terminating only its own PID(s) ${pids.join(", ")} (exact launcher-dir match).`);
       for (const pid of pids) {
-        if ((await automationPids()).includes(pid)) {
+        if ((await launcherPids()).includes(pid)) {
           await deps.terminatePid(pid, { force: true });
         }
       }
@@ -248,9 +248,9 @@ export async function batchClose({
     }
     if (gone) {
       closedDirs.add(p.dir);
-      log(`✓ Automation instance for ${label(p)} closed and verified.`);
+      log(`✓ Connect instance for ${label(p)} closed and verified.`);
     } else {
-      fail(p, "automation instance still running after CDP close and targeted termination");
+      fail(p, "Connect instance still running after CDP close and targeted termination");
     }
   }
 

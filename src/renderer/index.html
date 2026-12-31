@@ -12,45 +12,9 @@
     <input id="search" type="search" placeholder="Search profiles…" />
   </header>
 
-  <section class="panel" id="agent-panel">
-    <h2>AI Task Agent <span class="muted small">(Stagehand + Gemini, local Chrome)</span></h2>
-    <label class="field-label" for="global-instruction">Global instruction — used for any profile that has no per-profile instruction</label>
-    <textarea id="global-instruction" rows="3"
-      placeholder="e.g. Go to example.com, log in is already done, open Settings and turn on email notifications. Output is optional — just perform the actions."></textarea>
-    <div id="gemini-keys"></div>
-    <div class="settings-row">
-      <input id="gemini-key" type="password" placeholder="Add Gemini API key (saved encrypted, local only)" />
-      <button id="add-gemini-key" class="open">Add Key</button>
-    </div>
-    <p class="muted small">Auto-fallback: ek model ki quota (429) ya high-demand (503) hit ho to agent wait/retry karke khud agle model par chala jayega (3.5 Flash Lite 500/day → 3.1 Flash Lite 500/day → 20/day walay models), aur ek key ke saaray models khatam hon to agli API key par switch karke chain dobara shuru karega. <b>Note:</b> quota per Google project hai — extra key tabhi faida degi jab woh <b>doosre project/account</b> ki ho; same project ki keys ek hi quota share karti hain.</p>
-    <div class="settings-row">
-      <select id="gemini-model" title="Gemini model"></select>
-      <input id="gemini-model-custom" type="text" placeholder="custom model id, e.g. gemini-3.5-flash-lite" title="Custom Gemini model" class="hidden" />
-      <button id="save-agent-settings" class="open">Save</button>
-      <span id="agent-settings-status" class="muted small"></span>
-    </div>
-    <div class="settings-row max-steps-row">
-      <label class="field-label" for="agent-max-steps"><b>Max steps</b> (default 100)</label>
-      <input id="agent-max-steps" type="number" min="0" max="1000" step="1" title="Max agent steps (0 = unlimited)" />
-    </div>
-    <p class="muted small" id="max-steps-hint">Ye sirf <b>safety limit</b> hai: agar agent kisi page par atak kar ek hi action dohrata rahe (infinite loop), to har step 2+ API calls khata hai aur din bhar ki free quota khatam ho sakti hai — is liye run yahan ruk jata hai. Lamba task hai to isay <b>1000 tak</b> barha do, ya <b>0 = unlimited</b> kar do. <span id="max-steps-warning" class="hidden"><b>⚠ Unlimited:</b> run sirf task complete honay, Stop dabane, ya quota khatam honay par rukega.</span> Limit hit ho jaye to Chrome open rehti hai — value barha kar Save karo aur dobara <b>Run Agent</b> dabao, agent wahi se resume karega.</p>
-    <p class="muted small" id="model-hint">Free API key par <b>gemini-3.5-flash-lite</b> ya <b>gemini-3.1-flash-lite</b> rakho — dono ki free quota <b>500 requests/day</b> hai. Dhyaan do: purana <b>gemini-2.5-flash-lite sirf 20/day</b> hai, aur 2.0 models / Pro ka free quota 0 hai. Agent har step par 2+ API calls karta hai, to 20/day wala model ek task mein khatam ho sakta hai. Exact limit AI Studio ke rate-limit page par dikhti hai (reset dopahar ~1 baje PKT).</p>
-    <div id="agent-controls" class="hidden">
-      <button id="stop-agent" class="remove">Stop Agent</button>
-      <button id="resume-agent" class="open hidden">Resume (manual step done)</button>
-      <span id="agent-status" class="muted small"></span>
-    </div>
-    <pre id="agent-log" class="log hidden"></pre>
-    <details id="workflows-wrap" open>
-      <summary>Saved workflows (replay = zero AI calls) · <span id="cache-stats"></span></summary>
-      <p class="muted small">Successful tasks auto-record as workflows. Replay kisi bhi profile par chal sakta hai — locator cache <b>global</b> hai (sab profiles share karte hain), step toote to hi AI repair karega. Variables JSON mein do, e.g. {"title":"New listing"}.</p>
-      <div id="workflows"></div>
-      <button id="clear-cache" class="remove">Clear locator cache</button>
-    </details>
-    <details id="history-wrap">
-      <summary>Run history</summary>
-      <div id="history"></div>
-    </details>
+  <section class="panel" id="activity-panel">
+    <h2>Activity</h2>
+    <pre id="app-log" class="log hidden"></pre>
   </section>
 
   <nav class="tabs">

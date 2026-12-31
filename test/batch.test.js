@@ -211,20 +211,20 @@ test("batchClose: at most ONE toolbar-button pass for all unidentified profiles"
   assert.equal(res.closed.length, 3);
 });
 
-test("batchClose: already-closed and agent-running skipped with reasons, others close", async () => {
+test("batchClose: already-closed and connect-running skipped with reasons, others close", async () => {
   const windows = [win(1, { appId: "Chrome.UserData.Profile 26" })];
   const { state, deps } = closeHarness({
     mainDirs: ["Profile 26", "Profile 27"], // 28 already closed
     windowsPass1: windows,
   });
   const res = await runBatchClose(deps, PROFILES.slice(0, 3), {
-    agentRunningDirs: ["Profile 27"],
+    busyDirs: ["Profile 27"],
   });
   assert.deepEqual(res.closed, ["Profile 26"]);
   assert.deepEqual(res.alreadyClosed, ["Profile 28"]);
   assert.equal(res.skipped.length, 1);
   assert.equal(res.skipped[0].dir, "Profile 27");
-  assert.match(res.skipped[0].reason, /agent running/);
+  assert.match(res.skipped[0].reason, /Connect running/);
   assert.deepEqual(state.closeCalls, [[1]]);
   assert.match(res.summary, /closed 1, already closed 1, failed 0, skipped 1/);
 });
@@ -271,12 +271,12 @@ test("batchClose: stop before WM_CLOSE leaves identified profiles not attempted,
   assert.match(res.summary, /not attempted 2 \(stopped\)/);
 });
 
-test("batchClose: automation instance closes via CDP, main window in same batch", async () => {
-  const automationProc = {
+test("batchClose: Connect instance closes via CDP, main window in same batch", async () => {
+  const launcherProc = {
     pid: 200,
     commandLine: chrome(`--user-data-dir="${BASE}\\launchers\\Profile 29" --remote-debugging-port=9222`),
   };
-  let processes = [mainProc, automationProc];
+  let processes = [mainProc, launcherProc];
   const windows = [win(1, { appId: "Chrome.UserData.Profile 26" })];
   const { state, deps } = closeHarness({
     mainDirs: ["Profile 26"], windowsPass1: windows, processes,
