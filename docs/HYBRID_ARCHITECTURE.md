@@ -204,3 +204,33 @@ Chrome/Gemini key here) — user's neutral-site run is the proof.
   Retries for those re-probe only. Idempotent actions
   (navigate/scroll/wait/read/extract/decision/tabs/vpn_connect)
   re-execute as before.
+
+## Portal: Close profile button (2026-12-31)
+
+Each profile row has a **Close** button next to Open, enabled only
+when the profile is detected open AND can be closed without touching
+other profiles (`src/closeLogic.js` decision logic,
+`src/closeProfile.js` verified orchestration; detection now also
+reports where a profile is open: main Chrome vs automation instance).
+
+- **Automation instance** (agent left it open): graceful CDP
+  `Browser.close` via the launcher dir's `DevToolsActivePort`;
+  fallback terminates only PIDs whose `--user-data-dir` exactly
+  equals that profile's launcher dir (exact match — "Profile 2"
+  never matches "Profile 20"). Verified by polling until the
+  automation process is gone.
+- **Main Chrome, sole open profile and that Chrome instance was
+  launched for this profile**: graceful close of the main
+  browser process by PID (WM_CLOSE/SIGTERM, never force), verified
+  against open-profile detection. State is re-checked immediately
+  before signalling.
+- **Main Chrome with other profiles open**: refused — they share one
+  browser process, so closing it would close them too. The button is
+  disabled with that reason as its tooltip; the user closes that one
+  window manually. Nothing is ever killed by image name.
+- **Agent running/queued on the profile**: Close disabled (stop the
+  run first) rather than yanking the browser mid-run.
+- Every attempt logs requested/method/verified-or-failed in the log
+  panel; a still-open profile after the bounded wait is reported as
+  FAILED, never claimed closed. Open re-enables once detection says
+  the profile is closed.

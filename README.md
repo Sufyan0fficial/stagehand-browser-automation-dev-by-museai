@@ -59,3 +59,15 @@ Linux (via electron-builder).
   *Advanced* in the app and Stagehand's `act()` will take over that step.
 - Multiple profiles can run at the same time (one Chrome window each),
   each with its own location/IP.
+
+## Profile portal (current)
+
+The portal lists Chrome profiles with search. **Open** opens that one
+profile (button reads disabled "Opened" while it is open). **Close**
+closes only that profile: an automation/agent instance via CDP, or a
+profile that is the only one open in a normal Chrome instance launched
+for that profile, via a graceful
+close. If other profiles are open in the same normal Chrome, Close is
+disabled with the reason — they share one Chrome process and the app
+will not close them. **Remove** hides a profile from this list only
+(never deletes the Chrome profile); the Removed tab recovers it.

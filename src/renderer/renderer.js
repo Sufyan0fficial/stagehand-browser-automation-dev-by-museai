@@ -1,14 +1,18 @@
 // Chrome profile portal + AI task agent.
-// Profiles: Open (disabled "Opened" while open), Remove (portal-only),
-// Removed tab + Recover. Agent: global instruction, optional per-profile
+// Profiles: Open (disabled "Opened" while open), Close (only that
+// profile; disabled with a reason when it cannot be closed safely),
+// Remove (portal-only), Removed tab + Recover. Agent: global instruction, optional per-profile
 // instruction (wins over global), per-profile location / primary
 // location / note fields, Run Agent with live log, stop/resume. No approval prompts — assigned task has full approval.
 let profiles = [];
 let removedProfiles = [];
 let tab = "profiles";
 let agentRunningDir = null;
+let agentRunningDirs = [];
+let agentQueuedDirs = [];
 let agentPaused = false;
 const openingDirs = new Set();
+const closingDirs = new Set();
 const justOpenedDirs = new Map();
 const expandedDirs = new Set();
 
@@ -120,6 +124,31 @@ function profileRow(p) {
       }
     };
 
+    // Close: enabled only when the profile is detected open AND can be
+    // closed without touching other profiles (main decides; the hint
+    // explains any refusal, e.g. shared main Chrome or agent running).
+    const closeBtn = el("button", "close-profile");
+    closeBtn.dataset.dir = p.dir;
+    if (closingDirs.has(p.dir)) {
+      closeBtn.textContent = "Closing…"; closeBtn.disabled = true;
+    } else {
+      closeBtn.textContent = "Close";
+      closeBtn.disabled = !(p.open && p.closeable);
+      closeBtn.title = p.open
+        ? (p.closeHint || "Close this profile")
+        : "Profile is not open";
+    }
+    closeBtn.onclick = async () => {
+      closingDirs.add(p.dir); render();
+      const res = await window.api.closeProfile({ profileDir: p.dir });
+      closingDirs.delete(p.dir);
+      if (res.ok) justOpenedDirs.delete(p.dir);
+      else appendLog(`✗ Close ${p.name} (${p.dir}): ${res.message || "failed"}`);
+      lastSignature = "";
+      render();
+      await refresh();
+    };
+
     const runBtn = el("button", "agent",
       agentRunningDir === p.dir ? "Agent Running…" : "Run Agent");
     runBtn.disabled = agentRunningDir === p.dir;
@@ -137,7 +166,7 @@ function profileRow(p) {
     };
 
     const editBtn = el("button", "remove",
-      expandedDirs.has(p.dir) ? "Close" : "Edit");
+      expandedDirs.has(p.dir) ? "Done" : "Edit");
     editBtn.title = "Location, primary location, note, per-profile instruction";
     editBtn.onclick = () => {
       expandedDirs.has(p.dir) ? expandedDirs.delete(p.dir) : expandedDirs.add(p.dir);
@@ -152,7 +181,7 @@ function profileRow(p) {
       await refresh();
     };
 
-    row.append(openBtn, runBtn, editBtn, removeBtn);
+    row.append(openBtn, closeBtn, runBtn, editBtn, removeBtn);
     wrap.append(row);
     if (expandedDirs.has(p.dir)) wrap.append(editPanel(p));
   } else {
@@ -372,6 +401,8 @@ async function refresh() {
   profiles = state.profiles;
   removedProfiles = state.removedProfiles;
   agentRunningDir = state.agentRunningDir;
+  agentRunningDirs = state.agentRunningDirs || [];
+  agentQueuedDirs = state.agentQueuedDirs || [];
   if (!settingsLoaded) {
     settingsLoaded = true;
     $("global-instruction").value = state.globalInstruction || "";
@@ -391,7 +422,8 @@ async function refresh() {
   renderWorkflows(state.workflows, state.cacheStats);
   const signature = JSON.stringify(
     [...profiles, ...removedProfiles].map((p) =>
-      [p.dir, p.name, !!p.open, p.fields, p.instructionSource, agentRunningDir])
+      [p.dir, p.name, !!p.open, p.openKind, !!p.closeable, p.fields,
+       p.instructionSource, agentRunningDir, agentRunningDirs, agentQueuedDirs])
   );
   // Don't re-render while user is editing a panel (would lose typing).
   const editing = document.activeElement?.closest?.(".edit-panel, #agent-panel");

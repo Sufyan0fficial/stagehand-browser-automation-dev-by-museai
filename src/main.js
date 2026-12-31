@@ -7,8 +7,12 @@ import {
   chromeExecutable,
   listChromeProfiles,
   detectOpenProfiles,
+  chromeProcesses,
+  terminateChromePid,
 } from "./profiles.js";
 import { reconcileOpened } from "./openState.js";
+import { classifyChromeProcesses, planClose, mainLaunchedFor } from "./closeLogic.js";
+import { closeProfile, cdpBrowserClose } from "./closeProfile.js";
 import { loadSettings, saveSettings, encryptSecret, decryptSecret } from "./store.js";
 import {
   resolveInstruction,
@@ -31,14 +35,36 @@ let win = null;
 const sessionOpened = new Map();
 
 // Detection shells out to the OS; cache briefly so renderer polling
-// stays cheap.
-let detectCache = { at: 0, value: { detected: [], chromeRunning: false } };
-function openProfileDirs(userDataDir) {
+// stays cheap. Tracks not just WHICH profiles are open but WHERE:
+// main Chrome (shared process, portal/manual opens) vs the isolated
+// automation instance (own process + CDP) — Close depends on it.
+let detectCache = { at: 0, value: null };
+function openInfo(userDataDir) {
   const now = Date.now();
-  if (now - detectCache.at > 3000) {
-    detectCache = { at: now, value: detectOpenProfiles(userDataDir) };
+  if (!detectCache.value || now - detectCache.at > 3000) {
+    const processes = chromeProcesses();
+    const detected = detectOpenProfiles(
+      userDataDir,
+      processes.map((p) => p.commandLine)
+    );
+    const classified = classifyChromeProcesses(processes, {
+      realUserDataDir: userDataDir,
+      launcherBaseDir: app.getPath("userData"),
+    });
+    detectCache = { at: now, value: { detected, classified } };
   }
-  return reconcileOpened({ ...detectCache.value, sessionOpened, now });
+  const { detected, classified } = detectCache.value;
+  const mainDirs = new Set(detected.chromeRunning ? detected.detected : []);
+  const automationDirs = new Set(classified.automationPidsByDir.keys());
+  const openDirs = reconcileOpened({ ...detected, sessionOpened, now });
+  for (const dir of automationDirs) openDirs.add(dir);
+  return {
+    openDirs,
+    mainDirs,
+    automationDirs,
+    mainBrowserPids: classified.mainBrowserPids,
+    classified,
+  };
 }
 
 
@@ -104,16 +130,39 @@ ipcMain.handle("get-state", () => {
   const settings = loadSettings();
   const hidden = new Set(settings.hiddenProfiles || []);
   const userDataDir = chromeUserDataDir();
-  const openDirs = openProfileDirs(userDataDir);
-  const all = listChromeProfiles(userDataDir).map((p) => ({
+  const info = openInfo(userDataDir);
+  const all = listChromeProfiles(userDataDir).map((p) => {
+    const automationOpen = info.automationDirs.has(p.dir);
+    const mainOpen = info.mainDirs.has(p.dir);
+    const plan = planClose({
+      profileDir: p.dir,
+      automationOpen,
+      mainOpenDirs: [...info.mainDirs],
+      mainBrowserPids: info.mainBrowserPids,
+      mainLaunchedForDir: mainLaunchedFor(info.classified, p.dir),
+      agentRunning:
+        runningAgents.has(p.dir) || agentQueue.some((q) => q.profileDir === p.dir),
+    });
+    return {
     ...p,
-    open: openDirs.has(p.dir),
+    open: info.openDirs.has(p.dir),
+    openKind: automationOpen && mainOpen ? "both"
+      : automationOpen ? "automation"
+      : mainOpen ? "main" : null,
+    closeable: plan.action !== "refuse",
+    closeHint:
+      plan.action === "cdp-close"
+        ? "Close this profile's automation Chrome window (other profiles untouched)"
+        : plan.action === "graceful-main-close"
+          ? "Close this profile (only profile open in your normal Chrome)"
+          : plan.reason,
     fields: normalizeProfileFields(settings.profileFields?.[p.dir]),
     instructionSource: resolveInstruction(
       settings.globalInstruction,
       settings.profileFields?.[p.dir]?.instruction
     ).source,
-  }));
+    };
+  });
   return {
     userDataDir,
     chromeExe: chromeExecutable(),
@@ -150,6 +199,52 @@ ipcMain.handle("open-profile", (_e, { profileDir }) => {
   sessionOpened.set(profileDir, Date.now());
   detectCache.at = 0; // re-detect on next poll
   return { ok: true };
+});
+
+// Close ONLY this profile, verified. Automation instance: CDP
+// Browser.close, fallback terminates only exact launcher-matched PIDs.
+// Main Chrome: graceful close only when this is the sole open profile;
+// with other profiles open it refuses rather than close them too.
+// Disabled while an agent run is active/queued on the profile.
+const closingDirs = new Set();
+ipcMain.handle("close-profile", async (_e, { profileDir }) => {
+  if (closingDirs.has(profileDir)) {
+    return { ok: false, message: "Close already in progress for this profile." };
+  }
+  const userDataDir = chromeUserDataDir();
+  const profile = listChromeProfiles(userDataDir).find((p) => p.dir === profileDir);
+  if (!profile) return { ok: false, message: "Profile not found." };
+  closingDirs.add(profileDir);
+  const log = (line) =>
+    sendToRenderer("agent-log", { profileDir, line, at: Date.now() });
+  try {
+    const result = await closeProfile({
+      profileDir,
+      profileName: profile.name,
+      realUserDataDir: userDataDir,
+      launcherBaseDir: app.getPath("userData"),
+      agentRunning:
+        runningAgents.has(profileDir) ||
+        agentQueue.some((q) => q.profileDir === profileDir),
+      pollMs: 1000,
+      deps: {
+        getProcesses: chromeProcesses,
+        // Fresh detection every poll (no cache) so verification is real.
+        detectMainOpenDirs: () => {
+          const d = detectOpenProfiles(userDataDir);
+          return d.chromeRunning ? d.detected : [];
+        },
+        cdpClose: cdpBrowserClose,
+        terminatePid: terminateChromePid,
+        log,
+      },
+    });
+    if (result.ok) sessionOpened.delete(profileDir);
+    detectCache.at = 0;
+    return result;
+  } finally {
+    closingDirs.delete(profileDir);
+  }
 });
 
 // Hide a profile from this portal only. The Chrome profile is untouched.

@@ -25,6 +25,8 @@ button {
 button.open { background: #1a73e8; color: #fff; }
 button.open:disabled { opacity: .6; cursor: default; }
 button.remove { background: #fff; border-color: #cfd4da; color: #b3261e; }
+button.close-profile { background: #fff; border-color: #cfd4da; color: #1a1d21; }
+button.close-profile:disabled { opacity: .45; cursor: default; }
 button.link {
   background: none; border: none; color: #1a73e8; padding: 0;
   font-size: inherit; text-decoration: underline;
