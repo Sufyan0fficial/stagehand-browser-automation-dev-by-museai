@@ -229,15 +229,28 @@ design was removed.
   signalling.
 - **Main Chrome with other profiles open** (shared process): close
   ONLY this profile's window(s) by handle. Windows are enumerated
-  (HWND/PID/title/class) with toolbar-button accessibility names via
-  UI Automation; a window is claimed only on an exact, unique
+  (HWND/PID/title/class/AppUserModelID) with toolbar-button
+  accessibility names via UI Automation; a window is claimed only on
+  an exact match — the AppUserModelID's profile directory
+  (`Chrome.UserData.Profile N`, strongest signal), or a unique
   profile-name/signed-in-name/email match in the title's profile
-  segment or the avatar button name, with no other profile matching
-  the same window. WM_CLOSE goes to those handles only (re-verified
-  PID+class first); the shared process is never signalled and nothing
-  is killed by image name. Duplicate profile names or no confident
-  match: nothing closes, FAILED is reported with the full window
-  inventory in the log for diagnosis.
+  segment or the avatar button name — with no other profile matching
+  the same window and no appId contradiction. WM_CLOSE goes to those
+  handles only (re-verified PID+class first); the shared process is
+  never signalled and nothing is killed by image name. Duplicate
+  profile names or no confident match: nothing closes, FAILED is
+  reported with the full window inventory in the log for diagnosis.
+- **Silent-no-op fix (2026-12-31, user screen recording)**: Close was
+  enabled and responsive but never closed anything and the failure
+  sat in the below-the-fold log. Likely causes: window titles carry
+  no profile segment on his setup, and the bounded BFS (depth 5 /
+  600 elements) never reached the avatar button. Now: AppUserModelID
+  identification in pass 1; toolbar scan is a pruned DFS (depth 10,
+  skips Document/TabItem subtrees, wider band); zero-window and
+  enumeration-script errors are distinct loud failures; the result
+  shows in a banner above the profile list; every attempt (raw
+  enumeration, match decision, verification) is appended to
+  `close-diagnostics.log` in userData, path shown in the banner.
 - **Agent running/queued on the profile**: Close disabled (stop the
   run first) rather than yanking the browser mid-run.
 - Every attempt logs requested/inventory/method/verified-or-failed

@@ -193,34 +193,82 @@ function profileCandidates(profile) {
     .filter(Boolean);
 }
 
-/** Exact candidate segments in a button accessibility name. */
+/** Exact candidate segments in a button accessibility name. Chrome's
+ * avatar/profile button name variants seen across versions include
+ * "USA12", "Profile: USA12", "Profile USA12", "USA12 profile",
+ * "USA12\nuser@example.com" and "Name (user@example.com)". All are
+ * reduced to exact segments; matching stays exact, never substring. */
 function buttonSegments(name) {
   const raw = String(name || "").trim();
   if (!raw) return [];
   const segs = new Set();
+  const add = (s) => { const v = normName(s); if (v) segs.add(v); };
   for (const part of raw.split(/[\n\r,;|]+/)) {
-    const p = part.trim().replace(/^profile\s*:\s*/i, "").trim();
-    if (p) segs.add(normName(p));
+    const p = part.trim();
+    if (!p) continue;
+    add(p);
+    add(p.replace(/^profile\s*[:\-–—]?\s+/i, ""));
+    add(p.replace(/\s+profile$/i, ""));
     const paren = p.match(/^(.*?)\s*\(([^)]+)\)\s*$/);
-    if (paren) {
-      if (paren[1].trim()) segs.add(normName(paren[1]));
-      if (paren[2].trim()) segs.add(normName(paren[2]));
-    }
+    if (paren) { add(paren[1]); add(paren[2]); }
   }
   return [...segs];
 }
 
-/** Profile-name segment of a Chrome window title, if present. */
+/**
+ * Profile dir encoded in a window's AppUserModelID, if any. Chrome
+ * sets a per-profile app id on its windows (used for taskbar
+ * grouping), of the form "Chrome.UserData.Profile 12" /
+ * "Chrome.UserData.Default" (separator variants tolerated). This is
+ * the strongest signal available: it names the profile DIRECTORY,
+ * which is unique even when display names collide. Hash-style app
+ * ids (web apps) return null and identify nothing.
+ */
+export function appIdProfileDir(appId) {
+  const raw = String(appId || "").trim();
+  if (!raw) return null;
+  const m = raw.match(/(?:^|[._\-])(Default|Profile[ _\-]?\d+)$/i);
+  if (!m) return null;
+  const seg = m[1].replace(/[_\-]/g, " ").replace(/\s+/g, " ");
+  if (/^default$/i.test(seg)) return "Default";
+  const num = seg.match(/^profile\s*(\d+)$/i);
+  return num ? `Profile ${Number(num[1])}` : null;
+}
+
+/** Profile-name segment of a Chrome window title, if present.
+ * Variants: "Tab - <Profile> - Google Chrome",
+ * "Tab - Google Chrome - <Profile>", "Tab - Google Chrome (<Profile>)".
+ * NOTE (2026-12-31 live report): on the user's machine Close never
+ * identified any window, consistent with titles carrying NO profile
+ * segment at all (just "New Tab - Google Chrome") — title matching
+ * alone cannot be relied on; appId/button signals must carry it. */
 function titleProfileSegments(title) {
   const parts = String(title || "").split(/\s[-–—]\s/).map((s) => s.trim()).filter(Boolean);
   const segs = new Set();
   for (let i = 0; i < parts.length; i++) {
+    const paren = parts[i].match(/^(?:google\s+)?chrome\s*\(([^)]+)\)$/i);
+    if (paren) { segs.add(normName(paren[1])); continue; }
     const isChrome = /^google chrome$/i.test(parts[i]) || /^chrome$/i.test(parts[i]);
     if (!isChrome) continue;
-    if (i > 0) segs.add(normName(parts[i - 1])); // "Tab - <Profile> - Google Chrome"
-    if (i < parts.length - 1) segs.add(normName(parts[i + 1])); // "Tab - Google Chrome - <Profile>"
+    if (i > 0) segs.add(normName(parts[i - 1]));
+    if (i < parts.length - 1) segs.add(normName(parts[i + 1]));
   }
   return [...segs];
+}
+
+/** Visible one-line result for the row/banner where the user clicked.
+ * The log panel sits below the fold in his view, so a failure logged
+ * only there reads as "silently does nothing" (2026-12-31 report). */
+export function closeResultBanner(result, profileName) {
+  if (!result) return { kind: "error", text: `✗ ${profileName}: close failed (no result)` };
+  const diag = result.diagnosticsPath
+    ? ` Diagnostics: ${result.diagnosticsPath} — send this file if it still fails.`
+    : "";
+  if (result.ok) return { kind: "ok", text: `✓ ${profileName} closed and verified. Other profiles untouched.` };
+  return {
+    kind: "error",
+    text: `✗ ${profileName}: ${result.message || "close failed"}${diag}`,
+  };
 }
 
 /**
@@ -233,12 +281,19 @@ function titleProfileSegments(title) {
  *           matched: [window...], inventory: [line...], reason }
  */
 export function matchChromeWindows(windows, target, allProfiles = [], mainPids = []) {
-  const eligible = (windows || []).filter((w) => {
-    if (!w || w.hwnd == null) return false;
-    if (w.className && w.className !== "Chrome_WidgetWin_1") return false;
-    if (mainPids.length && !mainPids.includes(Number(w.pid))) return false;
-    return true;
+  // Inventory EVERY enumerated window, including excluded ones with
+  // the exclusion reason — a silent filter here (wrong PID/class)
+  // would otherwise look exactly like "no window found".
+  const annotated = (windows || []).filter((w) => w && w.hwnd != null).map((w) => {
+    let excluded = null;
+    if (w.className && w.className !== "Chrome_WidgetWin_1") {
+      excluded = `class ${w.className} is not Chrome_WidgetWin_1`;
+    } else if (mainPids.length && !mainPids.includes(Number(w.pid))) {
+      excluded = `pid ${w.pid} not in main Chrome PID(s) ${mainPids.join(",")}`;
+    }
+    return { w, excluded };
   });
+  const eligible = annotated.filter((a) => !a.excluded).map((a) => a.w);
 
   // Candidate -> owning profile dirs. A candidate shared by two
   // profiles (e.g. duplicate profile names) cannot identify a window.
@@ -258,7 +313,7 @@ export function matchChromeWindows(windows, target, allProfiles = [], mainPids =
   const inventory = [];
   const matched = [];
   let ambiguous = null;
-  for (const w of eligible) {
+  for (const { w, excluded } of annotated) {
     const buttonNames = (w.buttons || []).map((b) => (typeof b === "string" ? b : b?.name)).filter(Boolean);
     const segs = new Set([
       ...titleProfileSegments(w.title),
@@ -269,13 +324,29 @@ export function matchChromeWindows(windows, target, allProfiles = [], mainPids =
     const hitOthers = [...segs].filter(
       (s) => owners.has(s) && ![...owners.get(s)].every((d) => d === target.dir)
     );
+    // AppUserModelID names the profile directory directly: strongest
+    // signal, unique even under duplicate display names.
+    const appDir = appIdProfileDir(w.appId);
+    const appHit = appDir === target.dir;
+    const appOther = appDir && appDir !== target.dir ? appDir : null;
     inventory.push(
       `hwnd=${w.hwnd} pid=${w.pid} title=${JSON.stringify(w.title || "")} ` +
+      `appId=${JSON.stringify(w.appId || "")} ` +
       `toolbarButtons=[${buttonNames.map((n) => JSON.stringify(n)).join(", ")}]` +
-      (hitTarget.length ? ` matchedCandidate=${JSON.stringify(hitTarget[0])}` : "")
+      (appHit ? ` matchedAppIdDir=${JSON.stringify(appDir)}` : "") +
+      (hitTarget.length ? ` matchedCandidate=${JSON.stringify(hitTarget[0])}` : "") +
+      (excluded ? ` EXCLUDED(${excluded})` : "")
     );
+    if (excluded) continue;
+    if (appOther && (hitTarget.length || appHit)) {
+      if (!ambiguous) {
+        ambiguous = `window hwnd=${w.hwnd} name-matches ${target.dir} but its AppUserModelID says ${appOther}`;
+      }
+      continue;
+    }
+    if (appHit && !hitOthers.length) { matched.push(w); continue; }
     if (!hitTarget.length) continue;
-    if (hitUnique.length && !hitOthers.length) {
+    if (hitUnique.length && !hitOthers.length && !appOther) {
       matched.push(w);
     } else if (!ambiguous) {
       ambiguous = hitOthers.length
@@ -283,6 +354,7 @@ export function matchChromeWindows(windows, target, allProfiles = [], mainPids =
         : `profile name ${JSON.stringify(target.name)} is shared by multiple profiles, so its windows cannot be told apart`;
     }
   }
+  void eligible;
 
   if (matched.length && !ambiguous) {
     return {
@@ -296,13 +368,20 @@ export function matchChromeWindows(windows, target, allProfiles = [], mainPids =
   if (ambiguous) {
     return { status: "ambiguous", hwnds: [], matched: [], inventory, reason: ambiguous };
   }
+  const seenTitles = [...new Set(annotated.map(({ w }) => w.title || "(no title)"))];
+  const seenButtons = [...new Set(annotated.flatMap(({ w }) =>
+    (w.buttons || []).map((b) => (typeof b === "string" ? b : b?.name)).filter(Boolean)))];
+  const seenAppIds = [...new Set(annotated.map(({ w }) => w.appId || "(none)"))];
   return {
     status: "not-found",
     hwnds: [],
     matched: [],
     inventory,
     reason:
-      `no Chrome window could be identified as ${target.name} (${target.dir}) ` +
-      `by exact profile name/email match in its title or toolbar profile button`,
+      `no Chrome window could be identified as ${target.name} (${target.dir}): ` +
+      `${annotated.length} window(s) seen, titles=[${seenTitles.map((t) => JSON.stringify(t)).join(", ")}], ` +
+      `appIds=[${seenAppIds.map((t) => JSON.stringify(t)).join(", ")}], ` +
+      `toolbar button names=[${seenButtons.map((t) => JSON.stringify(t)).join(", ") || "none read"}] — ` +
+      `none matched the profile name/email/dir exactly`,
   };
 }

@@ -35,6 +35,15 @@ function appendLog(line) {
   logEl.scrollTop = logEl.scrollHeight;
 }
 
+// Close result banner above the profile list. The log panel is below
+// the fold, so a failure logged only there read as a silent no-op
+// (2026-12-31 live report); the result must show where he clicked.
+function showCloseStatus(kind, text) {
+  const banner = $("close-status");
+  banner.className = `close-status ${kind}`;
+  banner.textContent = text;
+}
+
 function fieldsSummary(p) {
   const f = p.fields || {};
   const bits = [];
@@ -144,13 +153,23 @@ function profileRow(p) {
       // flight (logged there), and finally guarantees this row's
       // button resets even if the IPC call itself throws.
       closingDirs.add(p.dir); render();
+      showCloseStatus("pending", `Closing ${p.name} (${p.dir})…`);
       try {
         const res = await window.api.closeProfile({ profileDir: p.dir });
-        if (res.ok) justOpenedDirs.delete(p.dir);
-        else if (res.code !== "close-in-progress") {
-          appendLog(`✗ Close ${p.name} (${p.dir}): ${res.message || "failed"}`);
+        if (res.ok) {
+          justOpenedDirs.delete(p.dir);
+          showCloseStatus("ok", `✓ ${p.name} closed and verified. Other profiles untouched.`);
+        } else {
+          const diag = res.diagnosticsPath
+            ? ` Diagnostics file: ${res.diagnosticsPath} — send this file if it still fails.`
+            : "";
+          showCloseStatus("error", `✗ ${p.name}: ${res.message || "close failed"}${diag}`);
+          if (res.code !== "close-in-progress") {
+            appendLog(`✗ Close ${p.name} (${p.dir}): ${res.message || "failed"}`);
+          }
         }
       } catch (e) {
+        showCloseStatus("error", `✗ ${p.name}: ${e.message || e}`);
         appendLog(`✗ Close ${p.name} (${p.dir}): ${e.message || e}`);
       } finally {
         closingDirs.delete(p.dir);

@@ -477,6 +477,38 @@ public static class Win32Win {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  // Per-window AppUserModelID (System.AppUserModel.ID): Chrome sets a
+  // per-profile app id on its windows for taskbar grouping, of the
+  // form "Chrome.UserData.Profile 12". Strongest window->profile
+  // signal available; empty string when unset/unreadable.
+  [DllImport("shell32.dll")] static extern int SHGetPropertyStoreForWindow(IntPtr hwnd, ref Guid iid, out IPropertyStore store);
+  [DllImport("ole32.dll")] static extern int PropVariantClear(ref PROPVARIANT pv);
+  [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IPropertyStore {
+    int GetCount(out uint c);
+    int GetAt(uint i, out PROPERTYKEY key);
+    int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
+    int SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv);
+    int Commit();
+  }
+  [StructLayout(LayoutKind.Sequential)] struct PROPERTYKEY { public Guid fmtid; public uint pid; }
+  [StructLayout(LayoutKind.Sequential)] struct PROPVARIANT {
+    public ushort vt; public ushort r1; public ushort r2; public ushort r3;
+    public IntPtr p; public IntPtr p2;
+  }
+  public static string AppId(IntPtr h) {
+    try {
+      var iid = new Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99");
+      IPropertyStore store;
+      if (SHGetPropertyStoreForWindow(h, ref iid, out store) != 0 || store == null) return "";
+      var key = new PROPERTYKEY { fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), pid = 5 };
+      PROPVARIANT pv;
+      if (store.GetValue(ref key, out pv) != 0) return "";
+      try {
+        return pv.vt == 31 && pv.p != IntPtr.Zero ? Marshal.PtrToStringUni(pv.p) : "";
+      } finally { PropVariantClear(ref pv); }
+    } catch { return ""; }
+  }
   public static string Title(IntPtr h) { var s = new StringBuilder(1024); GetWindowText(h, s, s.Capacity); return s.ToString(); }
   public static string ClassOf(IntPtr h) { var s = new StringBuilder(256); GetClassName(h, s, s.Capacity); return s.ToString(); }
   public static List<IntPtr> ChromeWindows() {
@@ -513,6 +545,7 @@ function parseChromeWindowsJson(out) {
     pid: Number(w.pid),
     title: w.title || "",
     className: w.className || "",
+    appId: w.appId || "",
     buttons: Array.isArray(w.buttons) ? w.buttons : w.buttons ? [w.buttons] : [],
   }));
 }
@@ -537,16 +570,18 @@ function parseChromeWindowsJson(out) {
  */
 export async function chromeWindowsAsync({
   buttons = false,
-  timeoutMs = buttons ? 12000 : 8000,
+  timeoutMs = buttons ? 15000 : 8000,
   maxWindows = 40,
-  uiaBudgetMs = 7000,
+  uiaBudgetMs = 9000,
   run = runCommand,
 } = {}) {
   if (process.platform !== "win32") {
-    return { windows: [], timedOut: false, degraded: "not-windows" };
+    return { windows: [], timedOut: false, degraded: "not-windows", error: "not-windows" };
   }
   const script = `
 $ErrorActionPreference = 'SilentlyContinue'
+$scriptError = ''
+trap { $scriptError = $_.Exception.Message; continue }
 $deadline = [DateTime]::UtcNow.AddMilliseconds(${Math.max(1000, uiaBudgetMs)})
 Add-Type -TypeDefinition @'
 ${WIN32_WINDOW_HELPER}
@@ -570,35 +605,44 @@ foreach ($h in $handles) {
     try {
       $root = [System.Windows.Automation.AutomationElement]::FromHandle($h)
       if ($root) {
-        # Bounded BFS: depth cap keeps us in the browser chrome
-        # (tab strip / toolbar) and out of the page DOM; element cap
-        # and per-window budget stop a busy window from stalling us.
-        $winDeadline = [DateTime]::UtcNow.AddMilliseconds(1500)
+        # Targeted DFS for the toolbar avatar/profile button. The old
+        # BFS (depth 5, 600 elements) very likely never reached it:
+        # Chrome nests the toolbar deep (BrowserView > TopContainer >
+        # ToolbarView > ...) and BFS burns its budget across every
+        # tab first. DFS with pruning instead: never descend into the
+        # page Document or into TabItems, depth cap 10, element cap
+        # 2500, per-window budget — still never FindAll Descendants.
+        $winDeadline = [DateTime]::UtcNow.AddMilliseconds(2500)
         if ($winDeadline -gt $deadline) { $winDeadline = $deadline }
-        $queue = New-Object System.Collections.Queue
-        $queue.Enqueue(@($root, 0))
+        $stack = New-Object System.Collections.Stack
+        $stack.Push(@($root, 0))
         $visited = 0
-        while ($queue.Count -gt 0 -and $visited -lt 600) {
+        while ($stack.Count -gt 0 -and $visited -lt 2500) {
           if ([DateTime]::UtcNow -ge $winDeadline) { $partial = $true; break }
-          $item = $queue.Dequeue()
+          $item = $stack.Pop()
           $el = $item[0]; $depth = [int]$item[1]
           $visited++
           try {
+            $ct = $el.Current.ControlType
             if ($depth -gt 0 -and
-                $el.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button) {
+                $ct -eq [System.Windows.Automation.ControlType]::Button) {
               $name = $el.Current.Name
               $br = $el.Current.BoundingRectangle
               if ($name -and $br.Height -gt 0 -and $br.Height -lt 90 -and
-                  $br.Top -ge ($rect.Top + 30) -and
-                  $br.Top -lt ($rect.Top + 125)) {
+                  $br.Top -ge ($rect.Top - 5) -and
+                  $br.Top -lt ($rect.Top + 170)) {
                 $buttons += $name
-                if ($buttons.Count -ge 40) { break }
+                if ($buttons.Count -ge 60) { break }
               }
             }
-            if ($depth -lt 5) {
+            $prune = ($ct -eq [System.Windows.Automation.ControlType]::Document) -or
+                     ($ct -eq [System.Windows.Automation.ControlType]::TabItem)
+            if (-not $prune -and $depth -lt 10) {
               $kids = $el.FindAll([System.Windows.Automation.TreeScope]::Children,
                 [System.Windows.Automation.Condition]::TrueCondition)
-              foreach ($k in $kids) { $queue.Enqueue(@($k, ($depth + 1))) }
+              for ($i = $kids.Count - 1; $i -ge 0; $i--) {
+                $stack.Push(@($kids[$i], ($depth + 1)))
+              }
             }
           } catch {}
         }
@@ -608,10 +652,11 @@ foreach ($h in $handles) {
   $out += [pscustomobject]@{
     hwnd = $h.ToInt64(); pid = [int]$wpid
     title = [Win32Win]::Title($h); className = [Win32Win]::ClassOf($h)
+    appId = [Win32Win]::AppId($h)
     buttons = @($buttons | Select-Object -Unique)
   }
 }
-[pscustomobject]@{ windows = @($out); partial = $partial } | ConvertTo-Json -Compress -Depth 4
+[pscustomobject]@{ windows = @($out); partial = $partial; error = $scriptError } | ConvertTo-Json -Compress -Depth 4
 `;
   const { stdout, timedOut, error } = await runPowerShellAsync(
     script,
@@ -619,20 +664,27 @@ foreach ($h in $handles) {
     { timeoutMs, run }
   );
   if (timedOut) {
-    return { windows: [], timedOut: true, degraded: `window enumeration timed out after ${timeoutMs}ms and was killed` };
+    return { windows: [], timedOut: true, error: `timed out after ${timeoutMs}ms`, degraded: `window enumeration timed out after ${timeoutMs}ms and was killed` };
   }
   try {
     const parsed = JSON.parse(stdout.trim() || "{}");
     const windows = parseChromeWindowsJson(JSON.stringify(parsed.windows || []));
+    // A script error with zero windows is a distinct loud failure,
+    // never a quiet fallback (2026-12-31: silent no-op closes).
+    const scriptError = parsed.error ? String(parsed.error) : null;
     return {
       windows,
       timedOut: false,
+      error: windows.length === 0 ? scriptError : null,
       degraded: parsed.partial
         ? "toolbar-button scan hit its time/element budget; results may be partial"
-        : null,
+        : scriptError
+          ? `enumeration script reported: ${scriptError}`
+          : null,
     };
   } catch {
-    return { windows: [], timedOut: false, degraded: `window enumeration failed: ${error?.message || "unparseable output"}` };
+    const detail = error?.message || `unparseable output: ${stdout.trim().slice(0, 200) || "(empty)"}`;
+    return { windows: [], timedOut: false, error: detail, degraded: `window enumeration failed: ${detail}` };
   }
 }
 

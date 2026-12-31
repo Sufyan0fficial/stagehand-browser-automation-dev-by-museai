@@ -141,7 +141,7 @@ test("close: button scan timeout falls back to title-only, honest not-found", as
   assert.equal(res.ok, false);
   assert.equal(res.code, "window-not-found");
   assert.deepEqual(state.closedHwnds, []);
-  assert.ok(state.logs.some((l) => l.includes("falling back to title-only")));
+  assert.ok(state.logs.some((l) => l.includes("falling back to title/appId-only")));
 });
 
 test("close: degraded (partial) button scan still identifies and closes", async () => {

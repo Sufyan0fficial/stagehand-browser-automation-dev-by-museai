@@ -1,4 +1,5 @@
 import { app, BrowserWindow, ipcMain } from "electron";
+import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -280,6 +281,16 @@ ipcMain.handle("close-profile", async (_e, { profileDir }) => {
         listChromeWindows: (opts) => chromeWindowsAsync(opts),
         closeChromeWindows: closeChromeWindowsAsync,
         log,
+        // Persistent per-attempt diagnostics the user can send back:
+        // raw enumeration, match decision, verification outcome.
+        diagnostics: {
+          path: path.join(app.getPath("userData"), "close-diagnostics.log"),
+          append: (text) =>
+            fs.appendFileSync(
+              path.join(app.getPath("userData"), "close-diagnostics.log"),
+              text
+            ),
+        },
       },
     });
     if (result.ok) sessionOpened.delete(profileDir);

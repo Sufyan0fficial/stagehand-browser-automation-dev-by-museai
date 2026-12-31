@@ -67,11 +67,14 @@ profile (button reads disabled "Opened" while it is open). **Close**
 is enabled for every open profile (except while its agent runs) and
 closes only that profile: an automation/agent instance via CDP; a
 profile open in normal Chrome by closing only its own window(s)
-(identified by exact profile name/email in the window title / toolbar
-profile button), even when other profiles share that Chrome process —
-they stay open, and the shared process is never killed. If a window
-cannot be identified confidently, nothing closes and the log shows
-the full window inventory. Closing is fully async with stage-by-stage
+(identified by the window's per-profile AppUserModelID, or exact
+profile name/email in the window title / toolbar profile button),
+even when other profiles share that Chrome process — they stay open,
+and the shared process is never killed. If a window cannot be
+identified confidently, nothing closes; the result (success or the
+specific failure reason) shows in a banner above the profile list,
+and every attempt is appended to `close-diagnostics.log` in the
+app's userData folder (path shown in the banner) for diagnosis. Closing is fully async with stage-by-stage
 log progress and a hard deadline — the app stays responsive while a
 close runs, and only one close runs at a time. **Remove** hides a profile from this list only
 (never deletes the Chrome profile); the Removed tab recovers it.

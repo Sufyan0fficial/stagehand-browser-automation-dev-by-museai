@@ -125,8 +125,32 @@ export async function closeProfile({
 }) {
   const {
     getProcesses, detectMainOpenDirs, cdpClose, terminatePid,
-    listChromeWindows, closeChromeWindows, log = () => {},
+    listChromeWindows, closeChromeWindows,
   } = deps;
+  // Diagnostics: every log line of this attempt is also collected and
+  // appended to a persistent file (deps.diagnostics {path, append})
+  // so a failed close on the user's machine produces sendable
+  // evidence instead of another guessing round. The log panel is
+  // below the fold in his view; the file path is surfaced in the
+  // result/banner.
+  const diagLines = [];
+  const diagnosticsPath = deps.diagnostics?.path || null;
+  const log = (line) => {
+    diagLines.push(line);
+    if (deps.log) deps.log(line);
+  };
+  const diag = (line) => diagLines.push(line);
+  const finish = (result) => {
+    if (diagnosticsPath && deps.diagnostics?.append) {
+      const block =
+        `\n=== ${new Date().toISOString()} close ${profileName} (${profileDir}) ` +
+        `=> ok=${result.ok} code=${result.code || "-"} method=${result.method || "-"}\n` +
+        diagLines.join("\n") + "\n";
+      try { deps.diagnostics.append(block); } catch {}
+      return { ...result, diagnosticsPath };
+    }
+    return result;
+  };
   const target = profile || { dir: profileDir, name: profileName };
   const wait = deps.sleep || sleep;
   const launcherDir = launcherDirFor(launcherBaseDir, profileDir);
@@ -215,7 +239,7 @@ export async function closeProfile({
       const mainPids = (await bounded("checking what's open", classify)).mainBrowserPids;
 
       const normalize = (res) =>
-        Array.isArray(res) ? { windows: res, timedOut: false, degraded: null } : res;
+        Array.isArray(res) ? { windows: res, timedOut: false, degraded: null, error: null } : res;
 
       // Pass 1: window titles only — fast, no UI Automation. Chrome
       // puts the profile name in the title when several profiles share
@@ -233,6 +257,24 @@ export async function closeProfile({
         log(`✗ Close FAILED (enumeration-timeout): ${msg}`);
         return { ok: false, method, code: "enumeration-timeout", message: msg };
       }
+      if (pass1.error) {
+        const msg =
+          `Window enumeration FAILED (${pass1.error}); no Chrome windows could ` +
+          `be listed, so nothing was closed. This is an enumeration bug, not ` +
+          `a missing window — send the diagnostics file.`;
+        log(`✗ Close FAILED (enumeration-error): ${msg}`);
+        return { ok: false, method, code: "enumeration-error", message: msg };
+      }
+      if (!pass1.windows.length) {
+        const msg =
+          `Window enumeration found ZERO Chrome windows even though ` +
+          `${profileName} (${profileDir}) is detected open in main Chrome ` +
+          `(main PID(s): ${mainPids.join(", ") || "none"}). Nothing was closed. ` +
+          `Send the diagnostics file so this can be fixed from evidence.`;
+        log(`✗ Close FAILED (no-windows-found): ${msg}`);
+        return { ok: false, method, code: "no-windows-found", message: msg };
+      }
+      diag(`Pass 1 (titles+appId) raw: ${JSON.stringify(pass1.windows)}`);
       if (pass1.degraded) log(`⚠ ${pass1.degraded}`);
       setStage("identifying window",
         `${pass1.windows.length} Chrome window(s) found. Identifying ${profileName}'s window…`);
@@ -248,8 +290,9 @@ export async function closeProfile({
         const pass2 = normalize(
           await bounded("reading toolbar buttons", () => listChromeWindows({ buttons: true }))
         );
+        diag(`Pass 2 (toolbar buttons) raw: ${JSON.stringify(pass2.windows)} timedOut=${!!pass2.timedOut} error=${pass2.error || "-"} degraded=${pass2.degraded || "-"}`);
         if (pass2.timedOut || !pass2.windows.length) {
-          log(`⚠ Toolbar-button scan ${pass2.timedOut ? "timed out" : "returned no windows"}; falling back to title-only identification.`);
+          log(`⚠ Toolbar-button scan ${pass2.timedOut ? "timed out" : `returned no windows${pass2.error ? ` (error: ${pass2.error})` : ""}`}; falling back to title/appId-only identification.`);
         } else {
           if (pass2.degraded) log(`⚠ ${pass2.degraded}`);
           windows = pass2.windows;
@@ -400,7 +443,7 @@ export async function closeProfile({
   };
 
   try {
-    return await run();
+    return finish(await run());
   } catch (e) {
     if (e instanceof CloseTimeout) {
       const msg =
@@ -408,10 +451,10 @@ export async function closeProfile({
         `the profile may still be open; no other profile was touched. Retry, ` +
         `or close its window manually.`;
       log(`✗ Close FAILED (timeout): ${msg}`);
-      return { ok: false, method: "timeout", code: e.code, stage: e.stage, message: msg };
+      return finish({ ok: false, method: "timeout", code: e.code, stage: e.stage, message: msg });
     }
     const msg = `Close of ${profileName} (${profileDir}) failed during stage "${ctx.stage}": ${e.message}`;
     log(`✗ Close FAILED: ${msg}`);
-    return { ok: false, method: "error", code: "close-error", stage: ctx.stage, message: msg };
+    return finish({ ok: false, method: "error", code: "close-error", stage: ctx.stage, message: msg });
   }
 }

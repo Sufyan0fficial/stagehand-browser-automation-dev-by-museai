@@ -73,3 +73,12 @@ label.check { display: flex; align-items: center; gap: 6px; font-size: 14px; whi
 #agent-controls { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
 #history-wrap { margin-top: 12px; font-size: 14px; }
 .history-item { border-top: 1px solid #e3e6ea; padding: 8px 0; }
+/* Close result banner: visible right above the profile list, where
+   the user clicked — the log panel alone is below the fold. */
+.close-status {
+  border-radius: 8px; padding: 10px 12px; margin: 8px 0;
+  font-size: 14px; word-break: break-word;
+}
+.close-status.ok { background: #e6f4ea; border: 1px solid #34a853; color: #14532d; }
+.close-status.error { background: #fdecea; border: 1px solid #d93025; color: #7a1c14; }
+.close-status.pending { background: #fef7e0; border: 1px solid #f9ab00; color: #5f4700; }
