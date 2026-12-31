@@ -38,3 +38,11 @@ npm start
   Chrome profile); the Removed tab recovers it.
 - Per-profile manual Location text / Primary location / Note fields
   are separate from the PIA VPN location dropdown used by Connect.
+
+## Connect
+
+Save PIA credentials in the Connect panel, pick each profile's VPN
+location from the dropdown (PIA extension locations only), click
+**Connect**: location site setting Block → PIA login/connect/verify
+→ Muse extension add/login (manual sign-in pause; Muse password is
+never stored). Full mechanism and limits: `docs/CONNECT.md`.

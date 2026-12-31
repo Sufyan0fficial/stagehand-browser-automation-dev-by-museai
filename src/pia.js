@@ -1,54 +1,9 @@
-// PIA Chrome extension handling: download the official CRX from Google's
-// update service, unpack it, and read its manifest (popup path etc.).
-import fs from "node:fs";
-import path from "node:path";
+// PIA extension constants/logic: store ID, CRX header handling, the
+// extension's own location list, installed-extension detection, and
+// popup state classification. Download/load lives in extensions.js.
 import crypto from "node:crypto";
-import AdmZip from "adm-zip";
 
 export const PIA_EXTENSION_ID = "jplnlifepflhkbkgonidnobkakhmpnmh";
-
-const CRX_URL =
-  "https://clients2.google.com/service/update2/crx?response=redirect" +
-  "&prodversion=131.0.6778.86&acceptformat=crx2,crx3" +
-  `&x=id%3D${PIA_EXTENSION_ID}%26installsource%3Dondemand%26uc`;
-
-/**
- * Ensures the unpacked PIA extension exists under <baseDir>/pia-extension.
- * Returns { dir, manifest, popupPath, version }.
- */
-export async function ensurePiaExtension(baseDir, log = () => {}) {
-  const dir = path.join(baseDir, "pia-extension");
-  const manifestPath = path.join(dir, "manifest.json");
-
-  if (!fs.existsSync(manifestPath)) {
-    log("Downloading PIA extension from the Chrome Web Store…");
-    const res = await fetch(CRX_URL, {
-      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
-      redirect: "follow",
-    });
-    if (!res.ok) throw new Error(`Extension download failed: HTTP ${res.status}`);
-    const buf = Buffer.from(await res.arrayBuffer());
-    const zipBuf = crxToZip(buf);
-    fs.mkdirSync(dir, { recursive: true });
-    new AdmZip(zipBuf).extractAllTo(dir, true);
-    log("PIA extension downloaded and unpacked.");
-  }
-
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-  const popupPath =
-    manifest.action?.default_popup ||
-    manifest.browser_action?.default_popup ||
-    "popup.html";
-  return {
-    dir,
-    manifest,
-    popupPath,
-    version: manifest.version || "?",
-    // If the manifest carries a "key", the extension ID is fixed and
-    // derived from it; otherwise Chrome assigns one from the folder path.
-    extensionId: manifest.key ? idFromManifestKey(manifest.key) : null,
-  };
-}
 
 /** Chrome extension ID = first 16 bytes of SHA-256(public key), hex mapped to a-p. */
 export function idFromManifestKey(keyBase64) {
@@ -57,29 +12,6 @@ export function idFromManifestKey(keyBase64) {
   return [...hash.subarray(0, 16)]
     .map((b) => String.fromCharCode(97 + (b >> 4)) + String.fromCharCode(97 + (b & 15)))
     .join("");
-}
-
-/**
- * Find the ID Chrome assigned to our unpacked extension by scanning the
- * profile's "Secure Preferences" for an entry whose path matches.
- */
-export function discoverExtensionId(userDataDir, profileDir, extensionDir) {
-  for (const file of ["Secure Preferences", "Preferences"]) {
-    try {
-      const raw = fs.readFileSync(path.join(userDataDir, profileDir, file), "utf8");
-      const settings = JSON.parse(raw)?.extensions?.settings || {};
-      for (const [id, entry] of Object.entries(settings)) {
-        if (
-          entry?.path &&
-          path.resolve(entry.path).toLowerCase() ===
-            path.resolve(extensionDir).toLowerCase()
-        ) {
-          return id;
-        }
-      }
-    } catch {}
-  }
-  return null;
 }
 
 /** Strip the CRX2/CRX3 header, returning the embedded ZIP buffer. */
@@ -163,8 +95,11 @@ export function installedExtensions(prefs) {
       id,
       name: String(manifest.name || entry?.name || ""),
       popupPath:
+        manifest.side_panel?.default_path ||
         manifest.action?.default_popup ||
         manifest.browser_action?.default_popup ||
+        manifest.options_ui?.page ||
+        manifest.options_page ||
         "popup.html",
       // Chrome state: 1 = enabled, 0 = disabled.
       enabled: entry?.state !== 0,
@@ -175,9 +110,7 @@ export function installedExtensions(prefs) {
 
 /**
  * Find the PIA extension among installed extensions. NEVER trust an
- * ID invented by an LLM planner (2026-12-25: planner hallucinated
- * jplhfcldhkaabkjaednfcnifafhdinpb, popup was ERR_BLOCKED_BY_CLIENT,
- * connect click did nothing). Match the known store ID or the
+ * ID from anywhere else. Match the known store ID or the
  * manifest name; prefer an enabled entry.
  */
 export function findPiaExtension(prefs) {
@@ -189,18 +122,6 @@ export function findPiaExtension(prefs) {
       /\bpia\b/i.test(e.name)
   );
   return matches.find((e) => e.enabled) || matches[0] || null;
-}
-
-/** Read a profile's Preferences files and detect PIA. Null if absent. */
-export function detectPiaInProfile(userDataDir, profileDir) {
-  for (const file of ["Secure Preferences", "Preferences"]) {
-    try {
-      const raw = fs.readFileSync(path.join(userDataDir, profileDir, file), "utf8");
-      const found = findPiaExtension(JSON.parse(raw));
-      if (found) return found;
-    } catch {}
-  }
-  return null;
 }
 
 /** Navigation failures that must FAIL an action, never be marked ✓. */
@@ -242,7 +163,3 @@ export function classifyPiaIssue(text) {
   return "";
 }
 
-/** VPN failures must pause/stop — never fall back to step loop. Pure. */
-export function isVpnConnectFailure(e) {
-  return !!(e && (e.vpnFailure || e.noStepLoopFallback));
-}

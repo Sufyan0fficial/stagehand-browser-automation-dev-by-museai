@@ -19,6 +19,10 @@ import { closeProfile, cdpBrowserClose, createCloseCoordinator } from "./closePr
 import { batchOpen, batchClose } from "./batchProfiles.js";
 import { loadSettings, saveSettings, encryptSecret, decryptSecret } from "./store.js";
 import { normalizeProfileFields, applyProfileFields } from "./profileFields.js";
+import { maskedPiaCredentials } from "./settingsLogic.js";
+import { PIA_LOCATION_GROUPS } from "./pia.js";
+import { isValidPiaLocation, runConnectFlow } from "./connectLogic.js";
+import { createConnectStages } from "./connectProfile.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let win = null;
@@ -36,6 +40,7 @@ const batchState = { running: null, stopRequested: false };
 // Profiles with a Connect flow in flight: Close/batch-close skip them
 // rather than pulling the browser mid-Connect.
 const connectingDirs = new Set();
+const connectState = { dir: null, control: null, pausedReason: null };
 
 function sendToRenderer(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
@@ -74,7 +79,7 @@ async function openInfo(userDataDir) {
   const mainDirs = new Set(detected.chromeRunning ? detected.detected : []);
   const launcherDirs = new Set(classified.launcherPidsByDir.keys());
   const openDirs = reconcileOpened({ ...detected, sessionOpened, now });
-  for (const dir of automationDirs) openDirs.add(dir);
+  for (const dir of launcherDirs) openDirs.add(dir);
   return {
     openDirs,
     mainDirs,
@@ -142,6 +147,7 @@ ipcMain.handle("get-state", async () => {
               ? "Close only this profile's window in your normal Chrome (other open profiles stay open)"
               : "Close this profile's Chrome window (other profiles untouched)",
     fields: normalizeProfileFields(settings.profileFields?.[p.dir]),
+    vpnLocation: settings.vpnLocations?.[p.dir] || "",
     };
   });
   return {
@@ -150,6 +156,10 @@ ipcMain.handle("get-state", async () => {
     profiles: all.filter((p) => !hidden.has(p.dir)),
     removedProfiles: all.filter((p) => hidden.has(p.dir)),
     connectingDirs: [...connectingDirs],
+    connectRunningDir: connectState.dir,
+    connectPaused: !!connectState.pausedReason,
+    piaCredentials: maskedPiaCredentials(settings, decryptSecret),
+    piaLocationGroups: PIA_LOCATION_GROUPS,
   };
 });
 
@@ -168,6 +178,11 @@ function launchProfile(profileDir) {
   return { ok: true };
 }
 ipcMain.handle("open-profile", (_e, { profileDir }) => {
+  if (connectingDirs.has(profileDir)) {
+    const message = `Connect is running on ${profileDir}; ignoring this Open click until it finishes.`;
+    sendToRenderer("app-log", { profileDir, line: `⏳ ${message}`, at: Date.now() });
+    return { ok: false, code: "connect-in-progress", error: message };
+  }
   if (batchState.running) {
     const message = `Batch ${batchState.running} in progress; ignoring this Open click for ${profileDir} until it finishes.`;
     sendToRenderer("app-log", { profileDir, line: `⏳ ${message}`, at: Date.now() });
@@ -187,7 +202,7 @@ ipcMain.handle("open-profile", (_e, { profileDir }) => {
 // closeProfile itself has a hard overall deadline, so no row can
 // stick on "Closing…" forever.
 const closeCoordinator = createCloseCoordinator();
-ipcMain.handle("close-profile", async (_e, { profileDir }) => {
+async function closeOneProfile(profileDir, { ignoreBusy = false } = {}) {
   const log = (line) =>
     sendToRenderer("app-log", { profileDir, line, at: Date.now() });
   if (batchState.running) {
@@ -214,7 +229,7 @@ ipcMain.handle("close-profile", async (_e, { profileDir }) => {
       allProfiles: listChromeProfiles(userDataDir),
       realUserDataDir: userDataDir,
       launcherBaseDir: app.getPath("userData"),
-      busyRunning: connectingDirs.has(profileDir),
+      busyRunning: !ignoreBusy && connectingDirs.has(profileDir),
       assumeMainOpen:
         sessionOpened.has(profileDir) &&
         Date.now() - sessionOpened.get(profileDir) < 20000,
@@ -256,7 +271,8 @@ ipcMain.handle("close-profile", async (_e, { profileDir }) => {
   } finally {
     closeCoordinator.release(profileDir);
   }
-});
+}
+ipcMain.handle("close-profile", (_e, { profileDir }) => closeOneProfile(profileDir));
 
 // ---- Batch open / batch close (selected profiles) ----
 // Selection lives in the renderer; main re-resolves dirs against the
@@ -281,6 +297,9 @@ function resolveBatchProfiles(profileDirs) {
 function batchGate(kind) {
   if (batchState.running) {
     return `Batch ${batchState.running} already in progress; ignoring this Batch ${kind} click until it finishes.`;
+  }
+  if (connectState.dir) {
+    return `Connect is in progress for ${connectState.dir}; ignoring this Batch ${kind} click until it finishes.`;
   }
   if (closeCoordinator.activeDir()) {
     return `A single Close is in progress for ${closeCoordinator.activeDir()}; ignoring this Batch ${kind} click until it finishes.`;
@@ -416,4 +435,130 @@ ipcMain.handle("save-profile-fields", (_e, { profileDir, fields }) => {
   );
   saveSettings(settings);
   return { ok: true, fields: settings.profileFields[profileDir] };
+});
+
+// ---- Connect: location off -> PIA VPN -> Muse extension ----
+// Credentials: username stored plain (it is an account name, shown in
+// the panel), password encrypted via safeStorage; renderer only ever
+// sees a masked hint. Muse password is never stored — login pauses
+// for the user in that profile's window.
+ipcMain.handle("save-pia-credentials", (_e, { username, password } = {}) => {
+  const settings = loadSettings();
+  if (username !== undefined) settings.piaUsername = String(username || "").trim();
+  if (password) settings.piaPasswordEnc = encryptSecret(String(password));
+  saveSettings(settings);
+  return { ok: true, piaCredentials: maskedPiaCredentials(settings, decryptSecret) };
+});
+ipcMain.handle("clear-pia-credentials", () => {
+  const settings = loadSettings();
+  settings.piaUsername = "";
+  settings.piaPasswordEnc = "";
+  saveSettings(settings);
+  return { ok: true, piaCredentials: maskedPiaCredentials(settings, decryptSecret) };
+});
+ipcMain.handle("save-vpn-location", (_e, { profileDir, location } = {}) => {
+  if (!isValidPiaLocation(location)) {
+    return { ok: false, error: `"${location}" is not in the PIA extension location list.` };
+  }
+  const settings = loadSettings();
+  settings.vpnLocations = { ...(settings.vpnLocations || {}), [profileDir]: location };
+  saveSettings(settings);
+  return { ok: true, vpnLocation: location };
+});
+ipcMain.handle("stop-connect", () => {
+  if (connectState.control) connectState.control.stopped = true;
+  return { ok: true, running: connectState.dir };
+});
+ipcMain.handle("resume-connect", () => {
+  if (connectState.control) connectState.control.resume = true;
+  connectState.pausedReason = null;
+  return { ok: true, running: connectState.dir };
+});
+
+ipcMain.handle("connect-profile", async (_e, { profileDir, location } = {}) => {
+  const log = (line) =>
+    sendToRenderer("app-log", { profileDir, line, at: Date.now() });
+  const progress = (text) =>
+    sendToRenderer("connect-progress", { profileDir, text, paused: !!connectState.pausedReason });
+  if (connectState.dir) {
+    const message = `Connect already in progress for ${connectState.dir}; ignoring this Connect click.`;
+    log(`⏳ ${message}`);
+    return { ok: false, status: "FAILED", summary: message };
+  }
+  if (batchState.running || closeCoordinator.activeDir()) {
+    const message = "Batch/Close in progress; wait for it to finish, then click Connect.";
+    log(`⏳ ${message}`);
+    return { ok: false, status: "FAILED", summary: message };
+  }
+  const settings = loadSettings();
+  const vpnLocation = location || settings.vpnLocations?.[profileDir] || "";
+  if (!isValidPiaLocation(vpnLocation)) {
+    const message = "Pick a VPN location from the dropdown first (PIA extension locations only).";
+    log(`✗ Connect ${profileDir}: ${message}`);
+    return { ok: false, status: "FAILED", summary: message };
+  }
+  const credentials = {
+    username: settings.piaUsername || "",
+    password: decryptSecret(settings.piaPasswordEnc),
+  };
+  if (!credentials.username || !credentials.password) {
+    const message = "Save your PIA username and password in the Connect panel first.";
+    log(`✗ Connect ${profileDir}: ${message}`);
+    return { ok: false, status: "FAILED", summary: message };
+  }
+  const userDataDir = chromeUserDataDir();
+  const profile = listChromeProfiles(userDataDir).find((p) => p.dir === profileDir);
+  if (!profile) return { ok: false, status: "FAILED", summary: "Profile not found." };
+  settings.vpnLocations = { ...(settings.vpnLocations || {}), [profileDir]: vpnLocation };
+  saveSettings(settings);
+
+  const control = { stopped: false, resume: false };
+  connectState.dir = profileDir;
+  connectState.control = control;
+  connectState.pausedReason = null;
+  connectingDirs.add(profileDir);
+  sessionOpened.set(profileDir, Date.now());
+  log(`▶ Connect ${profile.name} (${profileDir}) → VPN location: ${vpnLocation}`);
+  try {
+    const stages = createConnectStages({
+      profile,
+      realUserDataDir: userDataDir,
+      launcherBaseDir: app.getPath("userData"),
+      chromeExe: chromeExecutable(),
+      credentials,
+      vpnLocation,
+      control,
+      log,
+      onProgress: progress,
+      onPause: (reason) => {
+        connectState.pausedReason = reason;
+        sendToRenderer("connect-progress", { profileDir, text: `Paused: ${reason}`, paused: true });
+      },
+      isProfileOpen: async () => {
+        detectCache.at = 0;
+        const info = await openInfo(userDataDir);
+        return {
+          mainOpen: info.mainDirs.has(profileDir),
+          launcherOpen: info.launcherDirs.has(profileDir),
+        };
+      },
+      closeProfileOnly: () => closeOneProfile(profileDir, { ignoreBusy: true }),
+    });
+    const result = await runConnectFlow({
+      deps: stages,
+      control,
+      log,
+      onProgress: progress,
+    });
+    return result;
+  } catch (e) {
+    log(`✗ Connect ${profile.name}: ${e.message}`);
+    return { ok: false, status: "FAILED", summary: e.message, stages: [] };
+  } finally {
+    connectingDirs.delete(profileDir);
+    connectState.dir = null;
+    connectState.control = null;
+    connectState.pausedReason = null;
+    detectCache.at = 0;
+  }
 });

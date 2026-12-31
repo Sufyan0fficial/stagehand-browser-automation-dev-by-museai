@@ -6,6 +6,9 @@ let profiles = [];
 let removedProfiles = [];
 let tab = "profiles";
 let connectingDirs = [];
+let connectRunningDir = null;
+let piaLocationGroups = [];
+let piaCredentialsLoaded = false;
 const openingDirs = new Set();
 const closingDirs = new Set();
 // Batch selection: module-level Set so polling refreshes / re-renders
@@ -107,6 +110,7 @@ function fieldsSummary(p) {
   const bits = [];
   if (f.location) bits.push(`📍 ${f.location}${f.primaryLocation ? " (primary)" : ""}`);
   else if (f.primaryLocation) bits.push("📍 primary location");
+  if (p.vpnLocation) bits.push(`VPN: ${p.vpnLocation}`);
   if (f.note) bits.push(f.note);
   return bits.join(" · ");
 }
@@ -249,6 +253,82 @@ function profileRow(p) {
       }
     };
 
+    // VPN location dropdown: ONLY the PIA extension's own locations,
+    // grouped by country. Saved per profile on change.
+    const vpnSelect = document.createElement("select");
+    vpnSelect.className = "vpn-location";
+    vpnSelect.title = `VPN location for ${p.name} (PIA extension locations)`;
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = "VPN location…";
+    vpnSelect.append(placeholder);
+    for (const group of piaLocationGroups) {
+      const og = document.createElement("optgroup");
+      og.label = group.country;
+      for (const loc of group.locations) {
+        const o = document.createElement("option");
+        o.value = loc;
+        o.textContent = loc;
+        og.append(o);
+      }
+      vpnSelect.append(og);
+    }
+    vpnSelect.value = p.vpnLocation || "";
+    vpnSelect.disabled = connectRunningDir === p.dir || !!batchRunning;
+    vpnSelect.onchange = async () => {
+      if (!vpnSelect.value) return;
+      const res = await window.api.saveVpnLocation(
+        { profileDir: p.dir, location: vpnSelect.value });
+      if (res.ok) {
+        p.vpnLocation = res.vpnLocation;
+        appendLog(`VPN location for ${p.name}: ${res.vpnLocation} (saved)`);
+      } else {
+        showCloseStatus("error", `✗ ${res.error || "Could not save VPN location"}`);
+      }
+      lastSignature = "";
+      await refresh();
+    };
+
+    const connectBtn = el("button", "connect",
+      connectRunningDir === p.dir ? "Connecting…" : "Connect");
+    connectBtn.disabled = !!connectRunningDir || !!batchRunning;
+    connectBtn.title = "1) Location site setting Block  2) PIA login + connect to selected VPN location + verify  3) Muse extension add + login";
+    connectBtn.onclick = async () => {
+      if (!vpnSelect.value) {
+        showCloseStatus("error", `✗ ${p.name}: pehle VPN location select karo.`);
+        vpnSelect.focus();
+        return;
+      }
+      connectRunningDir = p.dir;
+      connectingDirs = [p.dir];
+      $("connect-controls").classList.remove("hidden");
+      $("resume-connect").classList.add("hidden");
+      $("connect-status").textContent = `Connecting ${p.name}…`;
+      showCloseStatus("pending", `Connect ${p.name}: location off → PIA ${vpnSelect.value} → Muse…`);
+      appendLog(`▶ Connect ${p.name} (${p.dir}) → ${vpnSelect.value}`);
+      render();
+      try {
+        const res = await window.api.connectProfile(
+          { profileDir: p.dir, location: vpnSelect.value });
+        showCloseStatus(res.ok ? "ok" : "error",
+          `${res.ok ? "✓" : "✗"} ${p.name}: ${res.summary || res.status || "Connect finished"}`);
+        appendLog(`■ Connect ${p.name}: ${res.summary || res.status}`);
+        if (res.ok) justOpenedDirs.set(p.dir, Date.now());
+      } catch (e) {
+        showCloseStatus("error", `✗ ${p.name}: ${e.message || e}`);
+        appendLog(`✗ Connect ${p.name}: ${e.message || e}`);
+      } finally {
+        connectRunningDir = null;
+        connectingDirs = [];
+        $("connect-controls").classList.add("hidden");
+        lastSignature = "";
+        render();
+        await refresh();
+      }
+    };
+
+    const editBtn = el("button", "remove",
+      expandedDirs.has(p.dir) ? "Done" : "Edit");
     editBtn.title = "Location, primary location, note";
     editBtn.onclick = () => {
       expandedDirs.has(p.dir) ? expandedDirs.delete(p.dir) : expandedDirs.add(p.dir);
@@ -263,7 +343,7 @@ function profileRow(p) {
       await refresh();
     };
 
-    row.append(openBtn, closeBtn, editBtn, removeBtn);
+    row.append(openBtn, closeBtn, vpnSelect, connectBtn, editBtn, removeBtn);
     wrap.append(row);
     if (expandedDirs.has(p.dir)) wrap.append(editPanel(p));
   } else {
@@ -312,15 +392,24 @@ async function refresh() {
   profiles = state.profiles;
   removedProfiles = state.removedProfiles;
   connectingDirs = state.connectingDirs || [];
+  if (!connectRunningDir) connectRunningDir = state.connectRunningDir || null;
+  piaLocationGroups = state.piaLocationGroups || piaLocationGroups;
+  if (!piaCredentialsLoaded && state.piaCredentials) {
+    piaCredentialsLoaded = true;
+    $("pia-username").value = state.piaCredentials.username || "";
+    $("pia-credentials-status").textContent = state.piaCredentials.hasPassword
+      ? `PIA credentials saved ✓ (${state.piaCredentials.passwordHint})`
+      : "PIA credentials not saved yet";
+  }
   const listedDirs = new Set(profiles.map((p) => p.dir));
   for (const dir of [...selectedDirs]) {
     if (!listedDirs.has(dir)) selectedDirs.delete(dir);
   }
   const signature = JSON.stringify(
     [...profiles, ...removedProfiles].map((p) =>
-      [p.dir, p.name, !!p.open, p.openKind, !!p.closeable, p.fields, connectingDirs])
+      [p.dir, p.name, !!p.open, p.openKind, !!p.closeable, p.fields, p.vpnLocation, connectingDirs, connectRunningDir])
   );
-  const editing = document.activeElement?.closest?.(".edit-panel");
+  const editing = document.activeElement?.closest?.(".edit-panel, #connect-panel");
   if (signature !== lastSignature && !editing) {
     lastSignature = signature;
     render();
@@ -328,6 +417,44 @@ async function refresh() {
 }
 
 window.api.onLog(({ line }) => appendLog(line));
+
+$("save-pia-credentials").onclick = async () => {
+  const username = $("pia-username").value.trim();
+  const password = $("pia-password").value;
+  if (!username || !password) {
+    $("pia-credentials-status").textContent = "Username aur password dono likho.";
+    return;
+  }
+  const res = await window.api.savePiaCredentials({ username, password });
+  $("pia-password").value = "";
+  $("pia-credentials-status").textContent =
+    `PIA credentials saved ✓ (${res.piaCredentials.passwordHint})`;
+  appendLog("PIA credentials saved (password encrypted).");
+};
+$("clear-pia-credentials").onclick = async () => {
+  await window.api.clearPiaCredentials();
+  $("pia-username").value = "";
+  $("pia-password").value = "";
+  $("pia-credentials-status").textContent = "PIA credentials cleared.";
+  appendLog("PIA credentials cleared.");
+};
+$("stop-connect").onclick = async () => {
+  await window.api.stopConnect();
+  appendLog("⏹ Connect stop requested.");
+  showCloseStatus("pending", "Stopping Connect…");
+};
+$("resume-connect").onclick = async () => {
+  await window.api.resumeConnect();
+  $("resume-connect").classList.add("hidden");
+  appendLog("▶ Resume clicked — re-checking manual step.");
+};
+window.api.onConnectProgress(({ text, paused }) => {
+  if (connectRunningDir) {
+    showCloseStatus("pending", text);
+    $("connect-status").textContent = text;
+    $("resume-connect").classList.toggle("hidden", !paused);
+  }
+});
 
 $("batch-select-all").onclick = () => {
   // Respects the current search filter: only shown profiles.

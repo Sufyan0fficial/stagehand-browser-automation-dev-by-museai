@@ -12,8 +12,21 @@
     <input id="search" type="search" placeholder="Search profiles…" />
   </header>
 
-  <section class="panel" id="activity-panel">
-    <h2>Activity</h2>
+  <section class="panel" id="connect-panel">
+    <h2>Connect <span class="muted small">(location off → PIA VPN → Muse extension)</span></h2>
+    <p class="muted small">PIA credentials yahan save karo (password encrypted save hota hai, is computer se bahar nahi jata). Phir har profile ki row me <b>VPN location</b> select karke <b>Connect</b> dabao: pehle Chrome location site setting <b>Block</b> hogi, phir PIA extension login + selected location se connect + verify, uske baad hi Muse extension add hogi aur login ke liye pause hoga (Muse password app me save nahi hota).</p>
+    <div class="settings-row">
+      <input id="pia-username" type="text" placeholder="PIA username" autocomplete="off" />
+      <input id="pia-password" type="password" placeholder="PIA password (saved encrypted)" autocomplete="off" />
+      <button id="save-pia-credentials" class="open">Save</button>
+      <button id="clear-pia-credentials" class="remove">Clear</button>
+      <span id="pia-credentials-status" class="muted small"></span>
+    </div>
+    <div id="connect-controls" class="hidden">
+      <button id="stop-connect" class="remove">Stop Connect</button>
+      <button id="resume-connect" class="open hidden">Resume (manual step done)</button>
+      <span id="connect-status" class="muted small"></span>
+    </div>
     <pre id="app-log" class="log hidden"></pre>
   </section>
 

@@ -83,3 +83,11 @@ label.check { display: flex; align-items: center; gap: 6px; font-size: 14px; whi
 .batch-bar #batch-count { margin-right: auto; }
 .batch-bar button:disabled { opacity: .45; cursor: default; }
 input.batch-check { width: 18px; height: 18px; flex: 0 0 auto; cursor: pointer; }
+
+button.connect { background: #137333; color: #fff; }
+button.connect:disabled { opacity: .55; cursor: default; }
+select.vpn-location {
+  padding: 8px; border: 1px solid #cfd4da; border-radius: 8px;
+  font-size: 14px; font-family: inherit; background: #fff; max-width: 190px;
+}
+#connect-controls { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
