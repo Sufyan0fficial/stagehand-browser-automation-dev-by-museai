@@ -6,15 +6,15 @@ import {
   chromeUserDataDir,
   chromeExecutable,
   listChromeProfiles,
-  detectOpenProfiles,
-  chromeProcesses,
-  terminateChromePid,
-  chromeWindows,
-  closeChromeWindows,
+  detectOpenProfilesAsync,
+  chromeProcessesAsync,
+  terminateChromePidAsync,
+  chromeWindowsAsync,
+  closeChromeWindowsAsync,
 } from "./profiles.js";
 import { reconcileOpened } from "./openState.js";
 import { classifyChromeProcesses, planClose, mainLaunchedFor } from "./closeLogic.js";
-import { closeProfile, cdpBrowserClose } from "./closeProfile.js";
+import { closeProfile, cdpBrowserClose, createCloseCoordinator } from "./closeProfile.js";
 import { loadSettings, saveSettings, encryptSecret, decryptSecret } from "./store.js";
 import {
   resolveInstruction,
@@ -41,19 +41,29 @@ const sessionOpened = new Map();
 // main Chrome (shared process, portal/manual opens) vs the isolated
 // automation instance (own process + CDP) — Close depends on it.
 let detectCache = { at: 0, value: null };
-function openInfo(userDataDir) {
+let detectInFlight = null;
+// Async + deduped: detection shells out to PowerShell, and the old
+// synchronous version blocked the main process on every poll — part
+// of the "Not Responding" freeze. Concurrent polls share one run.
+async function openInfo(userDataDir) {
   const now = Date.now();
   if (!detectCache.value || now - detectCache.at > 3000) {
-    const processes = chromeProcesses();
-    const detected = detectOpenProfiles(
-      userDataDir,
-      processes.map((p) => p.commandLine)
-    );
-    const classified = classifyChromeProcesses(processes, {
-      realUserDataDir: userDataDir,
-      launcherBaseDir: app.getPath("userData"),
-    });
-    detectCache = { at: now, value: { detected, classified } };
+    if (!detectInFlight) {
+      detectInFlight = (async () => {
+        const processes = await chromeProcessesAsync();
+        const detected = detectOpenProfilesAsync(
+          userDataDir,
+          processes.map((p) => p.commandLine),
+          processes.length > 0
+        );
+        const classified = classifyChromeProcesses(processes, {
+          realUserDataDir: userDataDir,
+          launcherBaseDir: app.getPath("userData"),
+        });
+        detectCache = { at: Date.now(), value: { detected, classified } };
+      })().finally(() => { detectInFlight = null; });
+    }
+    await detectInFlight;
   }
   const { detected, classified } = detectCache.value;
   const mainDirs = new Set(detected.chromeRunning ? detected.detected : []);
@@ -128,11 +138,11 @@ function resolveAgentMaxSteps(settings) {
 // List Chrome profiles, minus any the user removed from this portal.
 // "Remove" only hides a profile here — it never deletes the Chrome
 // profile itself.
-ipcMain.handle("get-state", () => {
+ipcMain.handle("get-state", async () => {
   const settings = loadSettings();
   const hidden = new Set(settings.hiddenProfiles || []);
   const userDataDir = chromeUserDataDir();
-  const info = openInfo(userDataDir);
+  const info = await openInfo(userDataDir);
   const all = listChromeProfiles(userDataDir).map((p) => {
     const automationOpen = info.automationDirs.has(p.dir);
     const mainOpen = info.mainDirs.has(p.dir);
@@ -216,17 +226,26 @@ ipcMain.handle("open-profile", (_e, { profileDir }) => {
 // other profiles -> WM_CLOSE only this profile's identified window(s),
 // never the shared process. Disabled only while an agent run is
 // active/queued on the profile.
-const closingDirs = new Set();
+// One close at a time globally: a second Close click (any profile) is
+// ignored with a log line instead of starting a competing window
+// enumeration. The coordinator is always released in finally, and
+// closeProfile itself has a hard overall deadline, so no row can
+// stick on "Closing…" forever.
+const closeCoordinator = createCloseCoordinator();
 ipcMain.handle("close-profile", async (_e, { profileDir }) => {
-  if (closingDirs.has(profileDir)) {
-    return { ok: false, message: "Close already in progress for this profile." };
+  const log = (line) =>
+    sendToRenderer("agent-log", { profileDir, line, at: Date.now() });
+  const gate = closeCoordinator.tryAcquire(profileDir);
+  if (!gate.ok) {
+    log(`⏳ ${gate.reason}`);
+    return { ok: false, code: "close-in-progress", message: gate.reason };
   }
   const userDataDir = chromeUserDataDir();
   const profile = listChromeProfiles(userDataDir).find((p) => p.dir === profileDir);
-  if (!profile) return { ok: false, message: "Profile not found." };
-  closingDirs.add(profileDir);
-  const log = (line) =>
-    sendToRenderer("agent-log", { profileDir, line, at: Date.now() });
+  if (!profile) {
+    closeCoordinator.release(profileDir);
+    return { ok: false, message: "Profile not found." };
+  }
   try {
     const result = await closeProfile({
       profileDir,
@@ -243,16 +262,23 @@ ipcMain.handle("close-profile", async (_e, { profileDir }) => {
         Date.now() - sessionOpened.get(profileDir) < 20000,
       pollMs: 1000,
       deps: {
-        getProcesses: chromeProcesses,
+        // All async with hard timeouts (profiles.js): nothing in the
+        // close path may block the main process.
+        getProcesses: () => chromeProcessesAsync(),
         // Fresh detection every poll (no cache) so verification is real.
-        detectMainOpenDirs: () => {
-          const d = detectOpenProfiles(userDataDir);
+        detectMainOpenDirs: async () => {
+          const processes = await chromeProcessesAsync();
+          const d = detectOpenProfilesAsync(
+            userDataDir,
+            processes.map((p) => p.commandLine),
+            processes.length > 0
+          );
           return d.chromeRunning ? d.detected : [];
         },
         cdpClose: cdpBrowserClose,
-        terminatePid: terminateChromePid,
-        listChromeWindows: chromeWindows,
-        closeChromeWindows,
+        terminatePid: terminateChromePidAsync,
+        listChromeWindows: (opts) => chromeWindowsAsync(opts),
+        closeChromeWindows: closeChromeWindowsAsync,
         log,
       },
     });
@@ -260,7 +286,7 @@ ipcMain.handle("close-profile", async (_e, { profileDir }) => {
     detectCache.at = 0;
     return result;
   } finally {
-    closingDirs.delete(profileDir);
+    closeCoordinator.release(profileDir);
   }
 });
 

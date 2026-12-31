@@ -244,6 +244,21 @@ design was removed.
   in the log panel; a still-open profile after the bounded wait is
   reported as FAILED, never claimed closed. Open re-enables once
   detection says the profile is closed.
+- **Freeze fix (2026-12-31, user screenshot "Chrome Profiles (Not
+  Responding)", two rows stuck on "Closing…")**: the close path used
+  synchronous `execFileSync` PowerShell/UIA enumeration on the
+  Electron main process, and the UIA scan used `FindAll Descendants`
+  per window (forcing Chrome to build each page's whole accessibility
+  tree). Now: every close-path OS call is async with a hard timeout +
+  kill (`runCommand` in `src/profiles.js`); window identification is
+  titles-first with the toolbar-button UIA scan only as a bounded
+  fallback (BFS depth/element/time budgets, partial results returned,
+  title-only fallback logged); each stage logs live as it starts; the
+  whole close has a 45s hard deadline that aborts with FAILED naming
+  the stage; one close at a time globally (a second Close click is
+  ignored with a log line); `get-state` detection is async + deduped
+  so polling cannot freeze the UI either. Regression tests:
+  `test/closeFreeze.test.js`.
 - Not live-verified agent-side: the Windows UIA enumeration and
   WM_CLOSE delivery are unit-tested decision logic behind injected
   deps; the user's machine run is the proof.

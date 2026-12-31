@@ -71,5 +71,7 @@ profile open in normal Chrome by closing only its own window(s)
 profile button), even when other profiles share that Chrome process —
 they stay open, and the shared process is never killed. If a window
 cannot be identified confidently, nothing closes and the log shows
-the full window inventory. **Remove** hides a profile from this list only
+the full window inventory. Closing is fully async with stage-by-stage
+log progress and a hard deadline — the app stays responsive while a
+close runs, and only one close runs at a time. **Remove** hides a profile from this list only
 (never deletes the Chrome profile); the Removed tab recovers it.

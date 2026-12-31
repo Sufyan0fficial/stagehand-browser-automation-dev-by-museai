@@ -4,12 +4,65 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   parseLastActiveProfiles,
   parseProfileDirsFromCommandLines,
 } from "./openState.js";
 import { classifyChromeProcesses } from "./closeLogic.js";
+
+/**
+ * Run a command WITHOUT blocking the Electron main process, with a hard
+ * timeout: on expiry the child is killed and the promise resolves with
+ * timedOut=true instead of hanging. This exists because the Close path
+ * previously used execFileSync for PowerShell/UIA enumeration, which
+ * froze the whole app ("Chrome Profiles (Not Responding)") for up to
+ * the 30s sync timeout per call. Resolves (never rejects) with
+ * { stdout, stderr, code, timedOut, error }.
+ * spawnImpl is injectable for tests.
+ */
+export function runCommand(file, args = [], {
+  timeoutMs = 10000,
+  env = null,
+  maxOutputBytes = 4 * 1024 * 1024,
+  spawnImpl = spawn,
+} = {}) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnImpl(file, args, {
+        windowsHide: true,
+        env: env || process.env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (e) {
+      resolve({ stdout: "", stderr: "", code: null, timedOut: false, error: e });
+      return;
+    }
+    let stdout = "", stderr = "", settled = false, timedOut = false;
+    const finish = (code, error = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ stdout, stderr, code, timedOut, error });
+    };
+    const kill = () => { try { child.kill("SIGKILL"); } catch {} };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      kill();
+      // Resolve now even if the child ignores the kill: the caller must
+      // never wait on a hung external process.
+      finish(null, new Error(`${file} timed out after ${timeoutMs}ms and was killed`));
+    }, timeoutMs);
+    child.stdout?.on("data", (d) => {
+      stdout += d;
+      if (stdout.length > maxOutputBytes) { kill(); finish(null, new Error(`${file} output exceeded ${maxOutputBytes} bytes`)); }
+    });
+    child.stderr?.on("data", (d) => { if (stderr.length < 65536) stderr += d; });
+    child.on("error", (e) => finish(null, e));
+    child.on("close", (code) => finish(code));
+  });
+}
 
 export function chromeUserDataDir() {
   const home = os.homedir();
@@ -210,21 +263,54 @@ export function chromeProcesses() {
         ],
         { encoding: "utf8", windowsHide: true, timeout: 15000 }
       ).trim();
-      if (!out) return [];
-      const parsed = JSON.parse(out);
-      return (Array.isArray(parsed) ? parsed : [parsed])
-        .filter((p) => p && p.CommandLine)
-        .map((p) => ({ pid: p.ProcessId, commandLine: p.CommandLine }));
+      return parseChromeProcessesJson(out);
     }
     const out = execFileSync("ps", ["-ax", "-o", "pid=,command="], {
       encoding: "utf8",
       timeout: 15000,
     });
-    return out
-      .split(/\r?\n/)
-      .map((l) => l.match(/^\s*(\d+)\s+(.*)$/))
-      .filter((m) => m && /chrome|chromium/i.test(m[2]))
-      .map((m) => ({ pid: Number(m[1]), commandLine: m[2] }));
+    return parseChromeProcessesPs(out);
+  } catch {
+    return [];
+  }
+}
+
+function parseChromeProcessesJson(out) {
+  if (!out?.trim()) return [];
+  const parsed = JSON.parse(out);
+  return (Array.isArray(parsed) ? parsed : [parsed])
+    .filter((p) => p && p.CommandLine)
+    .map((p) => ({ pid: p.ProcessId, commandLine: p.CommandLine }));
+}
+
+function parseChromeProcessesPs(out) {
+  return out
+    .split(/\r?\n/)
+    .map((l) => l.match(/^\s*(\d+)\s+(.*)$/))
+    .filter((m) => m && /chrome|chromium/i.test(m[2]))
+    .map((m) => ({ pid: Number(m[1]), commandLine: m[2] }));
+}
+
+/**
+ * Async chromeProcesses(): never blocks the main process, hard timeout
+ * with kill. Used by the Close path and get-state polling.
+ */
+export async function chromeProcessesAsync({ timeoutMs = 8000, run = runCommand } = {}) {
+  try {
+    if (process.platform === "win32") {
+      const { stdout, timedOut } = await run(
+        "powershell.exe",
+        [
+          "-NoProfile", "-NonInteractive", "-Command",
+          "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | " +
+            "Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress",
+        ],
+        { timeoutMs }
+      );
+      return timedOut ? [] : parseChromeProcessesJson(stdout.trim());
+    }
+    const { stdout, timedOut } = await run("ps", ["-ax", "-o", "pid=,command="], { timeoutMs });
+    return timedOut ? [] : parseChromeProcessesPs(stdout);
   } catch {
     return [];
   }
@@ -249,6 +335,26 @@ export function terminateChromePid(pid, { force = false } = {}) {
     } else {
       process.kill(n, force ? "SIGKILL" : "SIGTERM");
     }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Async terminateChromePid(): same PID-only signalling, no main-process block. */
+export async function terminateChromePidAsync(pid, { force = false, timeoutMs = 8000, run = runCommand } = {}) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    if (process.platform === "win32") {
+      const { code, timedOut } = await run(
+        "taskkill",
+        force ? ["/PID", String(n), "/F"] : ["/PID", String(n)],
+        { timeoutMs }
+      );
+      return !timedOut && code === 0;
+    }
+    process.kill(n, force ? "SIGKILL" : "SIGTERM");
     return true;
   } catch {
     return false;
@@ -323,6 +429,27 @@ export function detectOpenProfiles(userDataDir = chromeUserDataDir(), knownLines
   return { detected: [...detected], chromeRunning: isChromeRunning(userDataDir) };
 }
 
+/**
+ * Async detectOpenProfiles(): Local State read + caller-supplied process
+ * command lines (from chromeProcessesAsync). No synchronous shell-outs,
+ * so verification polling cannot freeze the app. chromeRunning is
+ * derived from the supplied lines unless explicitly passed.
+ */
+export function detectOpenProfilesAsync(userDataDir = chromeUserDataDir(), knownLines = [], chromeRunning = null) {
+  const detected = new Set();
+  try {
+    const raw = fs.readFileSync(path.join(userDataDir, "Local State"), "utf8");
+    for (const dir of parseLastActiveProfiles(raw)) detected.add(dir);
+  } catch {}
+  for (const dir of parseProfileDirsFromCommandLines(knownLines, userDataDir)) {
+    detected.add(dir);
+  }
+  return {
+    detected: [...detected],
+    chromeRunning: chromeRunning ?? (knownLines?.length > 0),
+  };
+}
+
 // ---- Per-window close for shared main Chrome (Windows) ----
 //
 // Several profiles open in normal Chrome are windows inside ONE
@@ -363,90 +490,159 @@ public static class Win32Win {
 }
 `;
 
-function runPowerShell(script, env = {}) {
+/**
+ * Run a PowerShell script async with a hard timeout (killed on expiry).
+ * NEVER synchronous: the previous execFileSync version blocked the
+ * Electron main process for the whole enumeration, which is exactly
+ * the "Chrome Profiles (Not Responding)" freeze the user hit.
+ */
+async function runPowerShellAsync(script, env = {}, { timeoutMs = 10000, run = runCommand } = {}) {
   const encoded = Buffer.from(script, "utf16le").toString("base64");
-  return execFileSync(
+  return run(
     "powershell.exe",
     ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-    { encoding: "utf8", windowsHide: true, timeout: 30000, env: { ...process.env, ...env } }
+    { timeoutMs, env: { ...process.env, ...env } }
   );
 }
 
+function parseChromeWindowsJson(out) {
+  if (!out?.trim()) return [];
+  const parsed = JSON.parse(out);
+  return (Array.isArray(parsed) ? parsed : [parsed]).map((w) => ({
+    hwnd: w.hwnd,
+    pid: Number(w.pid),
+    title: w.title || "",
+    className: w.className || "",
+    buttons: Array.isArray(w.buttons) ? w.buttons : w.buttons ? [w.buttons] : [],
+  }));
+}
+
 /**
- * Enumerate visible Chrome top-level windows with toolbar button
- * accessibility names. Windows only; [] elsewhere or on failure.
- * Returns [{ hwnd, pid, title, className, buttons: [name...] }]
+ * Enumerate visible Chrome top-level windows. Windows only.
+ *
+ * Two modes, because UI Automation is the expensive part:
+ *  - buttons:false (default first pass): EnumWindows titles only, fast.
+ *    Chrome puts the profile name in the title when several profiles
+ *    share a user-data dir, so this alone usually identifies a window.
+ *  - buttons:true (fallback): additionally reads toolbar button
+ *    accessibility names, but BOUNDED: breadth-first walk with a depth
+ *    cap (never FindAll Descendants, which forced Chrome to build the
+ *    whole page accessibility tree per window and hung), a per-window
+ *    element cap and time budget, and a global script budget. Whatever
+ *    was collected before a budget runs out is still returned.
+ *
+ * The whole call is async with a hard timeout + kill, so it can never
+ * freeze the app. Returns { windows, timedOut, degraded } where
+ * degraded explains any fallback (timeout / partial UIA) for the log.
  */
-export function chromeWindows() {
-  if (process.platform !== "win32") return [];
+export async function chromeWindowsAsync({
+  buttons = false,
+  timeoutMs = buttons ? 12000 : 8000,
+  maxWindows = 40,
+  uiaBudgetMs = 7000,
+  run = runCommand,
+} = {}) {
+  if (process.platform !== "win32") {
+    return { windows: [], timedOut: false, degraded: "not-windows" };
+  }
   const script = `
 $ErrorActionPreference = 'SilentlyContinue'
+$deadline = [DateTime]::UtcNow.AddMilliseconds(${Math.max(1000, uiaBudgetMs)})
 Add-Type -TypeDefinition @'
 ${WIN32_WINDOW_HELPER}
 '@
-Add-Type -AssemblyName UIAutomationClient
-Add-Type -AssemblyName UIAutomationTypes
+$wantButtons = $env:PIA_WANT_BUTTONS -eq '1'
+if ($wantButtons) {
+  Add-Type -AssemblyName UIAutomationClient
+  Add-Type -AssemblyName UIAutomationTypes
+}
 $out = @()
-foreach ($h in [Win32Win]::ChromeWindows()) {
+$partial = $false
+$handles = [Win32Win]::ChromeWindows()
+if ($handles.Count -gt ${maxWindows}) { $handles = $handles[0..(${maxWindows} - 1)]; $partial = $true }
+foreach ($h in $handles) {
   $wpid = 0
   [void][Win32Win]::GetWindowThreadProcessId($h, [ref]$wpid)
   $rect = New-Object Win32Win+RECT
   [void][Win32Win]::GetWindowRect($h, [ref]$rect)
   $buttons = @()
-  try {
-    $el = [System.Windows.Automation.AutomationElement]::FromHandle($h)
-    if ($el) {
-      $cond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::Button)
-      $found = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
-      foreach ($b in $found) {
-        try {
-          $name = $b.Current.Name
-          $br = $b.Current.BoundingRectangle
-          # Toolbar row only: below the tab strip, above page content,
-          # small height. (Tab titles / page buttons must not identify
-          # a profile; the avatar button lives in this band.)
-          if ($name -and $br.Height -gt 0 -and $br.Height -lt 90 -and
-              $br.Top -ge ($rect.Top + 30) -and
-              $br.Top -lt ($rect.Top + 125)) {
-            $buttons += $name
-          }
-        } catch {}
-        if ($buttons.Count -ge 40) { break }
+  if ($wantButtons -and [DateTime]::UtcNow -lt $deadline) {
+    try {
+      $root = [System.Windows.Automation.AutomationElement]::FromHandle($h)
+      if ($root) {
+        # Bounded BFS: depth cap keeps us in the browser chrome
+        # (tab strip / toolbar) and out of the page DOM; element cap
+        # and per-window budget stop a busy window from stalling us.
+        $winDeadline = [DateTime]::UtcNow.AddMilliseconds(1500)
+        if ($winDeadline -gt $deadline) { $winDeadline = $deadline }
+        $queue = New-Object System.Collections.Queue
+        $queue.Enqueue(@($root, 0))
+        $visited = 0
+        while ($queue.Count -gt 0 -and $visited -lt 600) {
+          if ([DateTime]::UtcNow -ge $winDeadline) { $partial = $true; break }
+          $item = $queue.Dequeue()
+          $el = $item[0]; $depth = [int]$item[1]
+          $visited++
+          try {
+            if ($depth -gt 0 -and
+                $el.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button) {
+              $name = $el.Current.Name
+              $br = $el.Current.BoundingRectangle
+              if ($name -and $br.Height -gt 0 -and $br.Height -lt 90 -and
+                  $br.Top -ge ($rect.Top + 30) -and
+                  $br.Top -lt ($rect.Top + 125)) {
+                $buttons += $name
+                if ($buttons.Count -ge 40) { break }
+              }
+            }
+            if ($depth -lt 5) {
+              $kids = $el.FindAll([System.Windows.Automation.TreeScope]::Children,
+                [System.Windows.Automation.Condition]::TrueCondition)
+              foreach ($k in $kids) { $queue.Enqueue(@($k, ($depth + 1))) }
+            }
+          } catch {}
+        }
       }
-    }
-  } catch {}
+    } catch {}
+  } elseif ($wantButtons) { $partial = $true }
   $out += [pscustomobject]@{
     hwnd = $h.ToInt64(); pid = [int]$wpid
     title = [Win32Win]::Title($h); className = [Win32Win]::ClassOf($h)
     buttons = @($buttons | Select-Object -Unique)
   }
 }
-ConvertTo-Json -InputObject @($out) -Compress -Depth 4
+[pscustomobject]@{ windows = @($out); partial = $partial } | ConvertTo-Json -Compress -Depth 4
 `;
+  const { stdout, timedOut, error } = await runPowerShellAsync(
+    script,
+    { PIA_WANT_BUTTONS: buttons ? "1" : "0" },
+    { timeoutMs, run }
+  );
+  if (timedOut) {
+    return { windows: [], timedOut: true, degraded: `window enumeration timed out after ${timeoutMs}ms and was killed` };
+  }
   try {
-    const out = runPowerShell(script).trim();
-    if (!out) return [];
-    const parsed = JSON.parse(out);
-    return (Array.isArray(parsed) ? parsed : [parsed]).map((w) => ({
-      hwnd: w.hwnd,
-      pid: Number(w.pid),
-      title: w.title || "",
-      className: w.className || "",
-      buttons: Array.isArray(w.buttons) ? w.buttons : w.buttons ? [w.buttons] : [],
-    }));
+    const parsed = JSON.parse(stdout.trim() || "{}");
+    const windows = parseChromeWindowsJson(JSON.stringify(parsed.windows || []));
+    return {
+      windows,
+      timedOut: false,
+      degraded: parsed.partial
+        ? "toolbar-button scan hit its time/element budget; results may be partial"
+        : null,
+    };
   } catch {
-    return [];
+    return { windows: [], timedOut: false, degraded: `window enumeration failed: ${error?.message || "unparseable output"}` };
   }
 }
 
 /**
  * Post WM_CLOSE to specific window handles, re-verifying each handle
  * still belongs to an expected PID and is a Chrome window first.
- * Returns the handles actually messaged. Windows only.
+ * Async with hard timeout. Returns the handles actually messaged.
+ * Windows only.
  */
-export function closeChromeWindows(hwnds, expectedPids = []) {
+export async function closeChromeWindowsAsync(hwnds, expectedPids = [], { timeoutMs = 8000, run = runCommand } = {}) {
   if (process.platform !== "win32" || !hwnds?.length) return [];
   const script = `
 $ErrorActionPreference = 'SilentlyContinue'
@@ -469,13 +665,13 @@ foreach ($t in $targets) {
 }
 ConvertTo-Json -InputObject @($done) -Compress
 `;
+  const { stdout, timedOut } = await runPowerShellAsync(script, {
+    PIA_CLOSE_HWNDS: hwnds.join(","),
+    PIA_CLOSE_PIDS: expectedPids.join(","),
+  }, { timeoutMs, run });
+  if (timedOut || !stdout.trim()) return [];
   try {
-    const out = runPowerShell(script, {
-      PIA_CLOSE_HWNDS: hwnds.join(","),
-      PIA_CLOSE_PIDS: expectedPids.join(","),
-    }).trim();
-    if (!out) return [];
-    const parsed = JSON.parse(out);
+    const parsed = JSON.parse(stdout.trim());
     return Array.isArray(parsed) ? parsed : [parsed];
   } catch {
     return [];

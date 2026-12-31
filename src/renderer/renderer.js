@@ -139,14 +139,25 @@ function profileRow(p) {
         : "Profile is not open";
     }
     closeBtn.onclick = async () => {
+      // Per-row state only: this row shows Closing…; other rows keep
+      // their own state. Main ignores a second close while one is in
+      // flight (logged there), and finally guarantees this row's
+      // button resets even if the IPC call itself throws.
       closingDirs.add(p.dir); render();
-      const res = await window.api.closeProfile({ profileDir: p.dir });
-      closingDirs.delete(p.dir);
-      if (res.ok) justOpenedDirs.delete(p.dir);
-      else appendLog(`✗ Close ${p.name} (${p.dir}): ${res.message || "failed"}`);
-      lastSignature = "";
-      render();
-      await refresh();
+      try {
+        const res = await window.api.closeProfile({ profileDir: p.dir });
+        if (res.ok) justOpenedDirs.delete(p.dir);
+        else if (res.code !== "close-in-progress") {
+          appendLog(`✗ Close ${p.name} (${p.dir}): ${res.message || "failed"}`);
+        }
+      } catch (e) {
+        appendLog(`✗ Close ${p.name} (${p.dir}): ${e.message || e}`);
+      } finally {
+        closingDirs.delete(p.dir);
+        lastSignature = "";
+        render();
+        await refresh();
+      }
     };
 
     const runBtn = el("button", "agent",
