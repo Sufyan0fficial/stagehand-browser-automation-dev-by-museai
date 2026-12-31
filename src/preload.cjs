@@ -4,6 +4,9 @@ contextBridge.exposeInMainWorld("api", {
   getState: () => ipcRenderer.invoke("get-state"),
   openProfile: (data) => ipcRenderer.invoke("open-profile", data),
   closeProfile: (data) => ipcRenderer.invoke("close-profile", data),
+  batchOpen: (data) => ipcRenderer.invoke("batch-open", data),
+  batchClose: (data) => ipcRenderer.invoke("batch-close", data),
+  batchStop: () => ipcRenderer.invoke("batch-stop"),
   removeProfile: (data) => ipcRenderer.invoke("remove-profile", data),
   restoreProfile: (data) => ipcRenderer.invoke("restore-profile", data),
   restoreProfiles: () => ipcRenderer.invoke("restore-profiles"),
@@ -22,4 +25,5 @@ contextBridge.exposeInMainWorld("api", {
   onAgentLog: (cb) => ipcRenderer.on("agent-log", (_e, p) => cb(p)),
   onAgentState: (cb) => ipcRenderer.on("agent-state", (_e, p) => cb(p)),
   onAgentDone: (cb) => ipcRenderer.on("agent-done", (_e, p) => cb(p)),
+  onBatchProgress: (cb) => ipcRenderer.on("batch-progress", (_e, p) => cb(p)),
 });

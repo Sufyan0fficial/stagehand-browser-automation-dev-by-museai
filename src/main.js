@@ -16,6 +16,7 @@ import {
 import { reconcileOpened } from "./openState.js";
 import { classifyChromeProcesses, planClose, mainLaunchedFor } from "./closeLogic.js";
 import { closeProfile, cdpBrowserClose, createCloseCoordinator } from "./closeProfile.js";
+import { batchOpen, batchClose } from "./batchProfiles.js";
 import { loadSettings, saveSettings, encryptSecret, decryptSecret } from "./store.js";
 import {
   resolveInstruction,
@@ -36,6 +37,12 @@ let win = null;
 // Trusted for a short grace period until OS detection catches up; after
 // that, detection decides, so closing a profile re-enables its button.
 const sessionOpened = new Map();
+
+// One batch (open or close) at a time. Single Open/Close clicks are
+// ignored with a log line while a batch runs, and a batch will not
+// start while a single close is in flight — never competing window
+// enumerations. Stop takes effect after the current profile/phase.
+const batchState = { running: null, stopRequested: false };
 
 // Detection shells out to the OS; cache briefly so renderer polling
 // stays cheap. Tracks not just WHICH profiles are open but WHERE:
@@ -201,13 +208,14 @@ ipcMain.handle("get-state", async () => {
     })),
     cacheStats: cacheStats(settings.locatorCache),
     agentRunningDir,
+    batchRunning: batchState.running,
     agentRunningDirs: [...runningAgents.keys()],
     agentQueuedDirs: agentQueue.map((q) => q.profileDir),
   };
 });
 
 // Open just that Chrome profile. Nothing else — no VPN, no Facebook.
-ipcMain.handle("open-profile", (_e, { profileDir }) => {
+function launchProfile(profileDir) {
   const exe = chromeExecutable();
   if (!exe) return { ok: false, error: "Chrome executable not found." };
   const child = spawn(
@@ -219,6 +227,14 @@ ipcMain.handle("open-profile", (_e, { profileDir }) => {
   sessionOpened.set(profileDir, Date.now());
   detectCache.at = 0; // re-detect on next poll
   return { ok: true };
+}
+ipcMain.handle("open-profile", (_e, { profileDir }) => {
+  if (batchState.running) {
+    const message = `Batch ${batchState.running} in progress; ignoring this Open click for ${profileDir} until it finishes.`;
+    sendToRenderer("agent-log", { profileDir, line: `⏳ ${message}`, at: Date.now() });
+    return { ok: false, code: "batch-in-progress", error: message };
+  }
+  return launchProfile(profileDir);
 });
 
 // Close ONLY this profile, verified. Automation instance: CDP
@@ -236,6 +252,11 @@ const closeCoordinator = createCloseCoordinator();
 ipcMain.handle("close-profile", async (_e, { profileDir }) => {
   const log = (line) =>
     sendToRenderer("agent-log", { profileDir, line, at: Date.now() });
+  if (batchState.running) {
+    const message = `Batch ${batchState.running} in progress; ignoring this Close click for ${profileDir} until it finishes.`;
+    log(`⏳ ${message}`);
+    return { ok: false, code: "batch-in-progress", message };
+  }
   const gate = closeCoordinator.tryAcquire(profileDir);
   if (!gate.ok) {
     log(`⏳ ${gate.reason}`);
@@ -298,6 +319,136 @@ ipcMain.handle("close-profile", async (_e, { profileDir }) => {
     return result;
   } finally {
     closeCoordinator.release(profileDir);
+  }
+});
+
+// ---- Batch open / batch close (selected profiles) ----
+// Selection lives in the renderer; main re-resolves dirs against the
+// real profile list and excludes removed (hidden) profiles, so a
+// stale selection can never act on a removed profile.
+function resolveBatchProfiles(profileDirs) {
+  const settings = loadSettings();
+  const hidden = new Set(settings.hiddenProfiles || []);
+  const byDir = new Map(
+    listChromeProfiles(chromeUserDataDir()).map((p) => [p.dir, p])
+  );
+  const seen = new Set();
+  const profiles = [];
+  for (const dir of profileDirs || []) {
+    if (seen.has(dir) || hidden.has(dir) || !byDir.has(dir)) continue;
+    seen.add(dir);
+    profiles.push(byDir.get(dir));
+  }
+  return profiles;
+}
+
+function batchGate(kind) {
+  if (batchState.running) {
+    return `Batch ${batchState.running} already in progress; ignoring this Batch ${kind} click until it finishes.`;
+  }
+  if (closeCoordinator.activeDir()) {
+    return `A single Close is in progress for ${closeCoordinator.activeDir()}; ignoring this Batch ${kind} click until it finishes.`;
+  }
+  return null;
+}
+
+ipcMain.handle("batch-stop", () => {
+  if (batchState.running) batchState.stopRequested = true;
+  return { ok: true, running: batchState.running };
+});
+
+ipcMain.handle("batch-open", async (_e, { profileDirs } = {}) => {
+  const log = (line) =>
+    sendToRenderer("agent-log", { profileDir: null, line, at: Date.now() });
+  const gate = batchGate("Open");
+  if (gate) { log(`⏳ ${gate}`); return { ok: false, code: "batch-in-progress", message: gate }; }
+  const profiles = resolveBatchProfiles(profileDirs);
+  if (!profiles.length) return { ok: false, message: "No profiles selected." };
+  batchState.running = "open";
+  batchState.stopRequested = false;
+  try {
+    const result = await batchOpen({
+      profiles,
+      deps: {
+        // Real detection only (main + automation), never the session
+        // grace — otherwise verification would pass on our own click.
+        detectOpenDirs: async () => {
+          detectCache.at = 0;
+          const info = await openInfo(chromeUserDataDir());
+          return [...new Set([...info.mainDirs, ...info.automationDirs])];
+        },
+        launch: (p) => launchProfile(p.dir),
+        log,
+        onProgress: ({ text }) =>
+          sendToRenderer("batch-progress", { kind: "open", text }),
+        shouldStop: () => batchState.stopRequested,
+      },
+    });
+    detectCache.at = 0;
+    return { ok: result.ok, ...result };
+  } finally {
+    batchState.running = null;
+    batchState.stopRequested = false;
+    detectCache.at = 0;
+  }
+});
+
+ipcMain.handle("batch-close", async (_e, { profileDirs } = {}) => {
+  const log = (line) =>
+    sendToRenderer("agent-log", { profileDir: null, line, at: Date.now() });
+  const gate = batchGate("Close");
+  if (gate) { log(`⏳ ${gate}`); return { ok: false, code: "batch-in-progress", message: gate }; }
+  const profiles = resolveBatchProfiles(profileDirs);
+  if (!profiles.length) return { ok: false, message: "No profiles selected." };
+  const userDataDir = chromeUserDataDir();
+  batchState.running = "close";
+  batchState.stopRequested = false;
+  try {
+    const result = await batchClose({
+      profiles,
+      allProfiles: listChromeProfiles(userDataDir),
+      realUserDataDir: userDataDir,
+      launcherBaseDir: app.getPath("userData"),
+      agentRunningDirs: [
+        ...runningAgents.keys(),
+        ...agentQueue.map((q) => q.profileDir),
+      ],
+      deps: {
+        getProcesses: () => chromeProcessesAsync(),
+        detectMainOpenDirs: async () => {
+          const processes = await chromeProcessesAsync();
+          const d = detectOpenProfilesAsync(
+            userDataDir,
+            processes.map((p) => p.commandLine),
+            processes.length > 0
+          );
+          return d.chromeRunning ? d.detected : [];
+        },
+        cdpClose: cdpBrowserClose,
+        terminatePid: terminateChromePidAsync,
+        listChromeWindows: (opts) => chromeWindowsAsync(opts),
+        closeChromeWindows: closeChromeWindowsAsync,
+        log,
+        onProgress: ({ text }) =>
+          sendToRenderer("batch-progress", { kind: "close", text }),
+        shouldStop: () => batchState.stopRequested,
+        diagnostics: {
+          path: path.join(app.getPath("userData"), "close-diagnostics.log"),
+          append: (text) =>
+            fs.appendFileSync(
+              path.join(app.getPath("userData"), "close-diagnostics.log"),
+              text
+            ),
+        },
+      },
+    });
+    for (const dir of result.closed) sessionOpened.delete(dir);
+    detectCache.at = 0;
+    return { ok: result.ok, ...result };
+  } finally {
+    batchState.running = null;
+    batchState.stopRequested = false;
+    detectCache.at = 0;
   }
 });
 

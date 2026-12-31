@@ -82,3 +82,13 @@ label.check { display: flex; align-items: center; gap: 6px; font-size: 14px; whi
 .close-status.ok { background: #e6f4ea; border: 1px solid #34a853; color: #14532d; }
 .close-status.error { background: #fdecea; border: 1px solid #d93025; color: #7a1c14; }
 .close-status.pending { background: #fef7e0; border: 1px solid #f9ab00; color: #5f4700; }
+/* Batch bar above the profile list: select all/clear/count + batch
+   open/close/stop, visible without scrolling. */
+.batch-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  background: #fff; border: 1px solid #e3e6ea; border-radius: 10px;
+  padding: 10px 12px; margin: 8px 0;
+}
+.batch-bar #batch-count { margin-right: auto; }
+.batch-bar button:disabled { opacity: .45; cursor: default; }
+input.batch-check { width: 18px; height: 18px; flex: 0 0 auto; cursor: pointer; }

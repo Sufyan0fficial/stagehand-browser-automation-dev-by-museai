@@ -76,5 +76,13 @@ specific failure reason) shows in a banner above the profile list,
 and every attempt is appended to `close-diagnostics.log` in the
 app's userData folder (path shown in the banner) for diagnosis. Closing is fully async with stage-by-stage
 log progress and a hard deadline — the app stays responsive while a
-close runs, and only one close runs at a time. **Remove** hides a profile from this list only
+close runs, and only one close runs at a time. **Batch Open / Batch
+Close**: tick profiles (or **Select all**, which respects the search
+filter), then batch-open the closed ones (sequential, ~1s stagger,
+each verified detected-open) or batch-close the open ones (one
+window enumeration identifies all selected windows, one WM_CLOSE
+pass, one verification loop — not a per-profile re-scan). Progress
+and a final summary (opened/closed, already open/closed,
+failed/skipped with names and reasons) show in the banner + log;
+**Stop Batch** stops after the current profile. **Remove** hides a profile from this list only
 (never deletes the Chrome profile); the Removed tab recovers it.

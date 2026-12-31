@@ -275,3 +275,31 @@ design was removed.
 - Not live-verified agent-side: the Windows UIA enumeration and
   WM_CLOSE delivery are unit-tested decision logic behind injected
   deps; the user's machine run is the proof.
+- **Live-proven single Close (2026-12-31 user recording)**: USA12
+  closed after ~14s of "Closing…", USA14 after ~21s, USA15 stayed
+  open, app responsive throughout. Per-close latency is dominated
+  by enumeration/toolbar scan + verification polling.
+- **Batch Open / Batch Close (2026-12-31, user request)**
+  (`src/batchProfiles.js`, tests `test/batch.test.js`): checkbox per
+  row + Select all (search-filter-respecting) / Clear / selected
+  count in a bar above the list; selection survives polling
+  re-renders and is pruned to listed profiles (removed excluded,
+  also re-checked in main). Batch Open launches selected closed
+  profiles sequentially with ~1s stagger, skips already-open, and
+  verifies each detected-open within a 15s per-profile timeout
+  (real detection, not session grace) — a timeout is a named
+  failure and the batch continues. Batch Close does NOT loop the
+  single-close path (14–21s × N): classify once, ONE enumeration
+  (titles/appId), at most ONE bounded toolbar-button pass for all
+  still-unidentified profiles, exact-match identification for every
+  selected profile, one WM_CLOSE call for all matched handles, one
+  verification polling loop; automation instances close via CDP
+  (targeted-terminate fallback as single close); already-closed
+  and agent-running profiles are skipped with reasons; unidentified
+  profiles fail named and nothing closes for them. Stop Batch takes
+  effect between profiles/phases (before WM_CLOSE is sent, nothing
+  closes), remainder reported not attempted. One batch at a time;
+  single Open/Close during a batch (and batch during a single
+  close) are ignored with a log line. Summary banner + log with
+  counts and named failures; batch-close attempts append to
+  `close-diagnostics.log` like single close.

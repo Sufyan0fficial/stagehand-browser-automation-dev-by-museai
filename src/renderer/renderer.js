@@ -13,6 +13,12 @@ let agentQueuedDirs = [];
 let agentPaused = false;
 const openingDirs = new Set();
 const closingDirs = new Set();
+// Batch selection: module-level Set so polling refreshes / re-renders
+// never lose checkboxes. Pruned on refresh to profiles still listed
+// (removed profiles are excluded from batch).
+const selectedDirs = new Set();
+let shownDirs = []; // dirs currently shown after the search filter
+let batchRunning = null; // "open" | "close" | null
 const justOpenedDirs = new Map();
 const expandedDirs = new Set();
 
@@ -42,6 +48,63 @@ function showCloseStatus(kind, text) {
   const banner = $("close-status");
   banner.className = `close-status ${kind}`;
   banner.textContent = text;
+}
+
+// Batch bar: Select all (respects search filter) / Clear / count /
+// Batch Open / Batch Close / Stop. Visible above the list, no
+// scrolling needed. Hidden on the Removed tab (removed profiles are
+// excluded from batch).
+function updateBatchBar() {
+  const bar = $("batch-bar");
+  if (!bar) return;
+  bar.classList.toggle("hidden", tab !== "profiles");
+  $("batch-count").textContent = `${selectedDirs.size} selected`;
+  const none = selectedDirs.size === 0;
+  $("batch-open").disabled = none || !!batchRunning;
+  $("batch-close").disabled = none || !!batchRunning;
+  $("batch-open").textContent = batchRunning === "open" ? "Opening…" : "Batch Open";
+  $("batch-close").textContent = batchRunning === "close" ? "Closing…" : "Batch Close";
+  $("batch-select-all").disabled = !!batchRunning;
+  $("batch-clear").disabled = none || !!batchRunning;
+  $("batch-stop").classList.toggle("hidden", !batchRunning);
+}
+
+async function runBatch(kind) {
+  if (batchRunning || !selectedDirs.size) return;
+  batchRunning = kind;
+  updateBatchBar();
+  render();
+  showCloseStatus("pending",
+    `Batch ${kind === "open" ? "Open" : "Close"}: ${selectedDirs.size} selected profile(s)…`);
+  try {
+    const res = kind === "open"
+      ? await window.api.batchOpen({ profileDirs: [...selectedDirs] })
+      : await window.api.batchClose({ profileDirs: [...selectedDirs] });
+    if (res.summary) {
+      const diag = kind === "close" && res.diagnosticsPath && (res.failed?.length)
+        ? ` Diagnostics file: ${res.diagnosticsPath} — send this file if it still fails.`
+        : "";
+      showCloseStatus(res.ok ? "ok" : "error", `${res.ok ? "✓ " : "✗ "}${res.summary}${diag}`);
+      appendLog(res.summary);
+      if (kind === "open") {
+        for (const dir of res.opened || []) justOpenedDirs.set(dir, Date.now());
+      } else {
+        for (const dir of res.closed || []) justOpenedDirs.delete(dir);
+      }
+    } else {
+      showCloseStatus("error", `✗ Batch ${kind}: ${res.message || "failed"}`);
+      appendLog(`✗ Batch ${kind}: ${res.message || "failed"}`);
+    }
+  } catch (e) {
+    showCloseStatus("error", `✗ Batch ${kind}: ${e.message || e}`);
+    appendLog(`✗ Batch ${kind}: ${e.message || e}`);
+  } finally {
+    batchRunning = null;
+    lastSignature = "";
+    updateBatchBar();
+    render();
+    await refresh();
+  }
 }
 
 function fieldsSummary(p) {
@@ -104,6 +167,20 @@ function editPanel(p) {
 function profileRow(p) {
   const wrap = el("div", "row-wrap");
   const row = el("div", "row");
+  if (tab === "profiles") {
+    const check = document.createElement("input");
+    check.type = "checkbox";
+    check.className = "batch-check";
+    check.checked = selectedDirs.has(p.dir);
+    check.disabled = !!batchRunning;
+    check.title = `Select ${p.name} for Batch Open / Batch Close`;
+    check.onchange = () => {
+      if (check.checked) selectedDirs.add(p.dir);
+      else selectedDirs.delete(p.dir);
+      updateBatchBar();
+    };
+    row.append(check);
+  }
   const info = el("div", "info");
   info.append(
     el("div", "name", p.name),
@@ -120,7 +197,13 @@ function profileRow(p) {
     else if (isOpen) {
       openBtn.textContent = "Opened"; openBtn.disabled = true;
       openBtn.title = "This Chrome profile is already open";
-    } else openBtn.textContent = "Open";
+    } else {
+      openBtn.textContent = "Open";
+      if (batchRunning) {
+        openBtn.disabled = true;
+        openBtn.title = `Batch ${batchRunning} in progress — wait for it to finish`;
+      }
+    }
     openBtn.onclick = async () => {
       openingDirs.add(p.dir); render();
       const res = await window.api.openProfile({ profileDir: p.dir });
@@ -142,10 +225,12 @@ function profileRow(p) {
       closeBtn.textContent = "Closing…"; closeBtn.disabled = true;
     } else {
       closeBtn.textContent = "Close";
-      closeBtn.disabled = !(p.open && p.closeable);
-      closeBtn.title = p.open
-        ? (p.closeHint || "Close this profile")
-        : "Profile is not open";
+      closeBtn.disabled = !(p.open && p.closeable) || !!batchRunning;
+      closeBtn.title = batchRunning
+        ? `Batch ${batchRunning} in progress — wait for it to finish`
+        : p.open
+          ? (p.closeHint || "Close this profile")
+          : "Profile is not open";
     }
     closeBtn.onclick = async () => {
       // Per-row state only: this row shows Closing…; other rows keep
@@ -318,6 +403,8 @@ function render() {
     p.dir.toLowerCase().includes(q) ||
     (p.fields?.location || "").toLowerCase().includes(q) ||
     (p.fields?.note || "").toLowerCase().includes(q));
+  shownDirs = shown.map((p) => p.dir);
+  updateBatchBar();
   listEl.innerHTML = "";
   if (!shown.length) {
     listEl.innerHTML = `<p class="muted">${tab === "removed" ? "No removed profiles." : "No profiles to show."}</p>`;
@@ -430,6 +517,12 @@ async function refresh() {
   const state = await window.api.getState();
   profiles = state.profiles;
   removedProfiles = state.removedProfiles;
+  // Selection survives refreshes; only drop dirs no longer listed
+  // (removed profiles are excluded from batch).
+  const listedDirs = new Set(profiles.map((p) => p.dir));
+  for (const dir of [...selectedDirs]) {
+    if (!listedDirs.has(dir)) selectedDirs.delete(dir);
+  }
   agentRunningDir = state.agentRunningDir;
   agentRunningDirs = state.agentRunningDirs || [];
   agentQueuedDirs = state.agentQueuedDirs || [];
@@ -512,6 +605,28 @@ window.api.onAgentDone((r) => {
   $("agent-controls").classList.add("hidden");
   lastSignature = "";
   refresh();
+});
+
+$("batch-select-all").onclick = () => {
+  // Respects the current search filter: only shown profiles.
+  for (const dir of shownDirs) selectedDirs.add(dir);
+  updateBatchBar();
+  render();
+};
+$("batch-clear").onclick = () => {
+  selectedDirs.clear();
+  updateBatchBar();
+  render();
+};
+$("batch-open").onclick = () => runBatch("open");
+$("batch-close").onclick = () => runBatch("close");
+$("batch-stop").onclick = async () => {
+  await window.api.batchStop();
+  showCloseStatus("pending", "Stopping batch after the current profile finishes…");
+  appendLog("⏹ Batch stop requested — takes effect after the current profile finishes.");
+};
+window.api.onBatchProgress(({ text }) => {
+  if (batchRunning) showCloseStatus("pending", text);
 });
 
 tabProfiles.onclick = () => { tab = "profiles"; render(); };

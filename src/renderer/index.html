@@ -58,6 +58,14 @@
     <button id="tab-removed" class="tab">Removed <span id="removed-count"></span></button>
   </nav>
   <p id="meta" class="muted"></p>
+  <div id="batch-bar" class="batch-bar">
+    <button id="batch-select-all" class="tab" title="Select every profile currently shown (respects the search filter)">Select all</button>
+    <button id="batch-clear" class="tab" title="Clear the selection">Clear</button>
+    <span id="batch-count" class="muted small">0 selected</span>
+    <button id="batch-open" class="open" disabled title="Open every selected profile that is currently closed">Batch Open</button>
+    <button id="batch-close" class="close-profile" disabled title="Close every selected profile that is currently open (other profiles untouched)">Batch Close</button>
+    <button id="batch-stop" class="remove hidden" title="Stop after the current profile finishes">Stop Batch</button>
+  </div>
   <div id="close-status" class="close-status hidden" role="status"></div>
   <div id="list"></div>
   <script src="renderer.js"></script>
