@@ -1,7 +1,8 @@
 // Chrome profile portal: Open (disabled "Opened" while open), Close
 // (only that profile's window; enabled whenever it is open, Connect
 // aside), Batch Open/Close, Remove (portal-only), Removed tab +
-// Recover, per-profile location / primary location / note fields.
+// Recover. (Edit panel removed 2026-12-31 per user; stored
+// location/note data is kept but has no UI.)
 let profiles = [];
 let removedProfiles = [];
 let tab = "profiles";
@@ -18,7 +19,6 @@ const selectedDirs = new Set();
 let shownDirs = []; // dirs currently shown after the search filter
 let batchRunning = null; // "open" | "close" | null
 const justOpenedDirs = new Map();
-const expandedDirs = new Set();
 
 const $ = (id) => document.getElementById(id);
 const listEl = $("list"), metaEl = $("meta"), searchEl = $("search");
@@ -115,49 +115,12 @@ function fieldsSummary(p) {
   return bits.join(" · ");
 }
 
-function editPanel(p) {
-  const f = p.fields || {};
-  const panel = el("div", "edit-panel");
-
-  const loc = document.createElement("input");
-  loc.type = "text"; loc.placeholder = "Location (type manually)";
-  loc.value = f.location || "";
-  const primaryWrap = el("label", "check");
-  const primary = document.createElement("input");
-  primary.type = "checkbox"; primary.checked = !!f.primaryLocation;
-  primaryWrap.append(primary, document.createTextNode(" Primary location"));
-  const note = document.createElement("input");
-  note.type = "text"; note.placeholder = "Note";
-  note.value = f.note || "";
-
-  const save = el("button", "open", "Save");
-  const status = el("span", "muted small");
-  save.onclick = async () => {
-    await window.api.saveProfileFields({
-      profileDir: p.dir,
-      fields: {
-        location: loc.value,
-        primaryLocation: primary.checked,
-        note: note.value,
-      },
-    });
-    status.textContent = "Saved ✓";
-    lastSignature = "";
-    await refresh();
-  };
-  const row1 = el("div", "settings-row");
-  row1.append(loc, primaryWrap);
-  const row2 = el("div", "settings-row");
-  row2.append(note, save, status);
-  panel.append(row1, row2);
-  return panel;
-}
-
 function profileRow(p) {
   const wrap = el("div", "row-wrap");
   const row = el("div", "row");
+  let check = null;
   if (tab === "profiles") {
-    const check = document.createElement("input");
+    check = document.createElement("input");
     check.type = "checkbox";
     check.className = "batch-check";
     check.checked = selectedDirs.has(p.dir);
@@ -166,9 +129,26 @@ function profileRow(p) {
     check.onchange = () => {
       if (check.checked) selectedDirs.add(p.dir);
       else selectedDirs.delete(p.dir);
+      row.classList.toggle("selected", check.checked);
       updateBatchBar();
     };
     row.append(check);
+    row.classList.add("selectable");
+    row.classList.toggle("selected", selectedDirs.has(p.dir));
+    // Clicking anywhere on the row toggles selection (the small
+    // checkbox alone was fiddly — user request 2026-12-31).
+    // Exceptions: buttons, the VPN dropdown, and any input/label
+    // keep their own behavior and never toggle selection.
+    row.title = `Click row to select/deselect ${p.name} for batch`;
+    row.onclick = (event) => {
+      if (batchRunning) return;
+      if (event.target.closest("button, select, input, textarea, a, label")) return;
+      if (selectedDirs.has(p.dir)) selectedDirs.delete(p.dir);
+      else selectedDirs.add(p.dir);
+      check.checked = selectedDirs.has(p.dir);
+      row.classList.toggle("selected", check.checked);
+      updateBatchBar();
+    };
   }
   const info = el("div", "info");
   info.append(
@@ -327,14 +307,6 @@ function profileRow(p) {
       }
     };
 
-    const editBtn = el("button", "remove",
-      expandedDirs.has(p.dir) ? "Done" : "Edit");
-    editBtn.title = "Location, primary location, note";
-    editBtn.onclick = () => {
-      expandedDirs.has(p.dir) ? expandedDirs.delete(p.dir) : expandedDirs.add(p.dir);
-      render();
-    };
-
     const removeBtn = el("button", "remove", "Remove");
     removeBtn.title = "Remove from this list only — does not delete the Chrome profile";
     removeBtn.onclick = async () => {
@@ -343,9 +315,8 @@ function profileRow(p) {
       await refresh();
     };
 
-    row.append(openBtn, closeBtn, vpnSelect, connectBtn, editBtn, removeBtn);
+    row.append(openBtn, closeBtn, vpnSelect, connectBtn, removeBtn);
     wrap.append(row);
-    if (expandedDirs.has(p.dir)) wrap.append(editPanel(p));
   } else {
     const recoverBtn = el("button", "open", "Recover");
     recoverBtn.title = "Bring this profile back to the main list";
@@ -409,7 +380,7 @@ async function refresh() {
     [...profiles, ...removedProfiles].map((p) =>
       [p.dir, p.name, !!p.open, p.openKind, !!p.closeable, p.fields, p.vpnLocation, connectingDirs, connectRunningDir])
   );
-  const editing = document.activeElement?.closest?.(".edit-panel, #connect-panel");
+  const editing = document.activeElement?.closest?.("#connect-panel");
   if (signature !== lastSignature && !editing) {
     lastSignature = signature;
     render();

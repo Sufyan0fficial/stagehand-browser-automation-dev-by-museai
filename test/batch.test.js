@@ -302,3 +302,56 @@ test("batchClose: zero-window enumeration is a loud named failure for every main
   assert.equal(state.closeCalls.length, 0);
   assert.match(state.diag, /batch-close/);
 });
+
+// Regression 2026-12-31 live log: 5 profiles launched and visibly
+// opened, but serial 15s verification on lagging Local State
+// detection reported opened 0 / failed 5. New flow launches all
+// first, then verifies together; late detection counts as opened.
+test("batchOpen: launches ALL first, late detection within budget counts opened", async () => {
+  const events = [];
+  let detectCalls = 0;
+  const deps = {
+    // Nothing detected during launch phase or first verify polls;
+    // all appear on the 4th detection call (Chrome starting slowly).
+    detectOpenDirs: async () => {
+      detectCalls++;
+      events.push(`detect${detectCalls}`);
+      return detectCalls >= 4 ? PROFILES.slice(0, 3).map((p) => p.dir) : [];
+    },
+    launch: async (p) => { events.push(`launch:${p.dir}`); return { ok: true }; },
+    sleep: async () => {},
+    log: () => {},
+    onProgress: () => {},
+  };
+  const res = await batchOpen({
+    profiles: PROFILES.slice(0, 3), deps,
+    staggerMs: 0, verifyTimeoutMs: 60000, pollMs: 1,
+  });
+  assert.deepEqual(res.opened.sort(), ["Profile 26", "Profile 27", "Profile 28"]);
+  assert.equal(res.failed.length, 0);
+  assert.match(res.summary, /opened 3, already open 0, failed 0/);
+  // All launches happened before verification polling began
+  // (detect1 = initial already-open check).
+  const launchIdx = events.map((e, i) => [e, i]).filter(([e]) => e.startsWith("launch:")).map(([, i]) => i);
+  const verifyIdx = events.indexOf("detect2");
+  assert.ok(Math.max(...launchIdx) < verifyIdx, `launches before verify: ${events.join(",")}`);
+});
+
+test("batchOpen: stop during verification reports unverified honestly", async () => {
+  let stop = false;
+  const deps = {
+    detectOpenDirs: async () => [],
+    launch: async () => { stop = true; return { ok: true }; },
+    sleep: async () => {},
+    log: () => {},
+    onProgress: () => {},
+    shouldStop: () => stop,
+  };
+  // Stop is set during the only launch; verify loop sees it.
+  const res = await batchOpen({
+    profiles: PROFILES.slice(0, 1), deps,
+    staggerMs: 0, verifyTimeoutMs: 60000, pollMs: 1,
+  });
+  assert.equal(res.opened.length, 0);
+  assert.match(res.failed[0].reason, /verification stopped/);
+});

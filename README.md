@@ -29,15 +29,21 @@ npm start
   identified confidently, nothing closes; the result shows in a
   banner above the list and every attempt is appended to
   `close-diagnostics.log` in the app's userData folder.
-- **Batch Open / Batch Close**: tick profiles (Select all respects
-  the search filter). Batch Open launches sequentially with a stagger
-  and verifies each; Batch Close identifies all selected windows in
-  one enumeration, closes them in one pass, and verifies in one
-  polling loop. Stop Batch stops after the current profile/phase.
+- **Batch Open / Batch Close**: click anywhere on a profile row to
+  select/deselect it (buttons and the VPN dropdown don't toggle;
+  selected rows are highlighted), or Select all (respects the search
+  filter). Batch Open launches all selected closed profiles with a
+  ~1s stagger, then verifies them together in one polling loop
+  (60s budget; detection includes window AppUserModelIDs because
+  Local State lags for profiles handed off to shared Chrome).
+  Batch Close identifies all selected windows in one enumeration,
+  closes them in one pass, and verifies in one polling loop.
+  Stop Batch stops after the current profile/phase.
 - **Remove** hides a profile from this list only (never deletes the
   Chrome profile); the Removed tab recovers it.
-- Per-profile manual Location text / Primary location / Note fields
-  are separate from the PIA VPN location dropdown used by Connect.
+- The PIA VPN location dropdown used by Connect is in each row.
+  (The old Edit panel for manual Location/Note was removed
+  2026-12-31; stored values are kept but have no UI.)
 
 ## Connect
 

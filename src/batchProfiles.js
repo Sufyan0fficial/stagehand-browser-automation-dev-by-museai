@@ -1,8 +1,10 @@
 // Batch open / batch close for selected Chrome profiles.
 //
-// Batch Open: sequential launches with a stagger, each verified
-// detected-open within a per-profile timeout; one slow profile never
-// stalls the batch — it is reported failed and the rest continue.
+// Batch Open: launch all selected closed profiles with a stagger,
+// then verify all together in one polling loop (60s budget). Serial
+// per-profile verification failed live: Local State detection lags
+// >15s for profiles handed off to shared Chrome, so visibly-open
+// profiles were reported failed.
 //
 // Batch Close: deliberately NOT a loop over the single-close path.
 // A single close took 14–21s on the user's machine (window
@@ -62,17 +64,30 @@ function makeReporter(deps, kind) {
 }
 
 /**
- * deps: detectOpenDirs() -> [dir] detected open (main or automation,
- *       NOT session-grace — verification must be real detection),
+ * deps: detectOpenDirs() -> [dir] detected open by REAL signals only
+ *       (main + Connect instance + window appId; never session-grace —
+ *       verification must not pass on our own click),
  *       launch(profile) -> {ok, error?} or throws,
  *       log, onProgress, sleep, shouldStop()
+ *
+ * Flow: launch every selected closed profile first (~1s stagger, no
+ * per-profile wait), THEN verify all together in one polling loop
+ * with a generous overall budget. The old serial design waited up to
+ * 15s per profile on Local State / command-line detection, which
+ * lags badly for a profile handed off to an already-running shared
+ * Chrome (the spawned chrome.exe exits immediately; Local State
+ * last_active_profiles updates late) — live result 2026-12-31: five
+ * profiles visibly open, summary "opened 0, failed 5", batch took
+ * 75s+. Window appId detection (live-proven in Close) is included in
+ * deps.detectOpenDirs by the caller, and late detection within the
+ * budget still counts as opened.
  */
 export async function batchOpen({
   profiles = [],
   deps,
   staggerMs = 1000,
-  verifyTimeoutMs = 15000,
-  pollMs = 1000,
+  verifyTimeoutMs = 60000,
+  pollMs = 2500,
 } = {}) {
   const wait = deps.sleep || sleep;
   const { log, progress } = makeReporter(deps, "open");
@@ -81,21 +96,28 @@ export async function batchOpen({
   };
   const total = profiles.length;
   log(`Batch Open requested: ${total} selected profile(s): ${profiles.map(label).join(", ") || "none"}`);
-  let openDirs = new Set(await deps.detectOpenDirs());
+  const openDirs = new Set(await deps.detectOpenDirs());
 
-  for (let i = 0; i < profiles.length; i++) {
-    const p = profiles[i];
-    if (deps.shouldStop?.()) {
-      result.notAttempted.push(...profiles.slice(i).map((x) => x.dir));
-      log(`⏹ Batch Open stopped by user. Not attempted: ${profiles.slice(i).map(label).join(", ")}`);
-      break;
-    }
+  const toLaunch = [];
+  for (const p of profiles) {
     if (openDirs.has(p.dir)) {
       result.alreadyOpen.push(p.dir);
       log(`↷ ${label(p)} already open — skipped.`);
-      continue;
+    } else {
+      toLaunch.push(p);
     }
-    progress(`Opening ${p.name} (${result.opened.length + result.failed.length + 1}/${total - result.alreadyOpen.length})…`);
+  }
+
+  // Phase 1: launch all, staggered, no verification waits in between.
+  const launched = [];
+  for (let i = 0; i < toLaunch.length; i++) {
+    const p = toLaunch[i];
+    if (deps.shouldStop?.()) {
+      result.notAttempted.push(...toLaunch.slice(i).map((x) => x.dir));
+      log(`⏹ Batch Open stopped by user. Not attempted: ${toLaunch.slice(i).map(label).join(", ")}`);
+      break;
+    }
+    progress(`Opening ${p.name} (${i + 1}/${toLaunch.length})…`);
     log(`Opening ${label(p)}…`);
     let launchError = null;
     try {
@@ -107,32 +129,52 @@ export async function batchOpen({
     if (launchError) {
       result.failed.push({ dir: p.dir, name: p.name, reason: launchError });
       log(`✗ ${label(p)} failed to launch: ${launchError}`);
-      continue;
+    } else {
+      launched.push(p);
     }
-    // Verify this one actually becomes detected-open, bounded so a
-    // slow/stuck profile cannot stall the whole batch.
+    if (i < toLaunch.length - 1 && !deps.shouldStop?.()) await wait(staggerMs);
+  }
+
+  // Phase 2: verify all launched profiles together. Each counts as
+  // opened the moment it is detected; loop ends early when all are.
+  if (launched.length) {
+    const pending = new Map(launched.map((p) => [p.dir, p]));
+    const budgetS = Math.round(verifyTimeoutMs / 1000);
+    progress(`Verifying ${launched.length} launched profile(s) opened…`);
+    log(`All launches sent. Verifying opened (up to ${budgetS}s; detection can lag while Chrome starts)…`);
     const deadline = Date.now() + verifyTimeoutMs;
-    let verified = false;
     for (;;) {
-      openDirs = new Set(await deps.detectOpenDirs());
-      if (openDirs.has(p.dir)) { verified = true; break; }
+      const detected = new Set(await deps.detectOpenDirs());
+      for (const [dir, p] of [...pending]) {
+        if (detected.has(dir)) {
+          pending.delete(dir);
+          result.opened.push(dir);
+          log(`✓ ${label(p)} opened and verified detected-open.`);
+        }
+      }
+      if (!pending.size) break;
+      if (deps.shouldStop?.()) {
+        for (const p of pending.values()) {
+          result.failed.push({
+            dir: p.dir, name: p.name,
+            reason: "verification stopped by user before it was detected open (it may still open)",
+          });
+          log(`⏹ ${label(p)} launched but verification stopped before detection — it may still open; row state will correct on the next poll.`);
+        }
+        pending.clear();
+        break;
+      }
       if (Date.now() >= deadline) break;
+      progress(`Verifying opened… (${result.opened.length}/${launched.length} detected, waiting for ${[...pending.values()].map((p) => p.name).join(", ")})`);
       await wait(pollMs);
     }
-    if (verified) {
-      result.opened.push(p.dir);
-      log(`✓ ${label(p)} opened and verified detected-open.`);
-    } else {
+    for (const p of pending.values()) {
       result.failed.push({
         dir: p.dir, name: p.name,
-        reason: `not detected open within ${Math.round(verifyTimeoutMs / 1000)}s of launch`,
+        reason: `not detected open within ${budgetS}s of launch`,
       });
-      log(`✗ ${label(p)} launched but not detected open within ${Math.round(verifyTimeoutMs / 1000)}s — continuing with the rest.`);
+      log(`✗ ${label(p)} launched but not detected open within ${budgetS}s. If its window is open, row state will correct on the next poll.`);
     }
-    // Stagger between launches so Chrome isn't hammered; no wait
-    // after the last profile or before a stop takes effect.
-    const moreToLaunch = profiles.slice(i + 1).some((x) => !openDirs.has(x.dir));
-    if (moreToLaunch && !deps.shouldStop?.()) await wait(staggerMs);
   }
 
   result.summary =

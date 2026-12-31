@@ -14,7 +14,7 @@ import {
   closeChromeWindowsAsync,
 } from "./profiles.js";
 import { reconcileOpened } from "./openState.js";
-import { classifyChromeProcesses, planClose, mainLaunchedFor } from "./closeLogic.js";
+import { classifyChromeProcesses, planClose, mainLaunchedFor, appIdProfileDir } from "./closeLogic.js";
 import { closeProfile, cdpBrowserClose, createCloseCoordinator } from "./closeProfile.js";
 import { batchOpen, batchClose } from "./batchProfiles.js";
 import { loadSettings, saveSettings, encryptSecret, decryptSecret } from "./store.js";
@@ -325,12 +325,30 @@ ipcMain.handle("batch-open", async (_e, { profileDirs } = {}) => {
     const result = await batchOpen({
       profiles,
       deps: {
-        // Real detection only (main + automation), never the session
-        // grace — otherwise verification would pass on our own click.
+        // Real detection only, never the session grace — otherwise
+        // verification would pass on our own click. Signals: Local
+        // State + command lines (mainDirs), Connect instances
+        // (launcherDirs), AND window AppUserModelIDs. The window
+        // signal is essential: a profile handed off to an
+        // already-running shared Chrome leaves no command line (the
+        // spawned chrome.exe exits) and Local State
+        // last_active_profiles updates late (>15s live), so the old
+        // verify reported visibly-open profiles as failed. AppId
+        // window identification is the same signal Close proved
+        // live. Enumeration is the async titles/appId pass only.
         detectOpenDirs: async () => {
           detectCache.at = 0;
           const info = await openInfo(chromeUserDataDir());
-          return [...new Set([...info.mainDirs, ...info.launcherDirs])];
+          const dirs = new Set([...info.mainDirs, ...info.launcherDirs]);
+          try {
+            const res = await chromeWindowsAsync({ buttons: false });
+            const windows = Array.isArray(res) ? res : res.windows || [];
+            for (const w of windows) {
+              const dir = appIdProfileDir(w.appId);
+              if (dir) dirs.add(dir);
+            }
+          } catch { /* window signal unavailable; other signals decide */ }
+          return [...dirs];
         },
         launch: (p) => launchProfile(p.dir),
         log,
