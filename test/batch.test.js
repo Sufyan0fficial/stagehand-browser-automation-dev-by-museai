@@ -355,3 +355,44 @@ test("batchOpen: stop during verification reports unverified honestly", async ()
   assert.equal(res.opened.length, 0);
   assert.match(res.failed[0].reason, /verification stopped/);
 });
+
+// Regression 2027-01-02 live: Batch Close reported "closed 0,
+// already closed 8, failed 0" while all 8 profiles were open.
+// Classification used only Local State / command lines, missing
+// profiles handed off to shared Chrome; UI showed them Opened.
+test("batchClose regression: appId-only open profiles are closed, not already-closed", async () => {
+  const windows = [
+    win(1, { appId: "Chrome.UserData.Profile 26" }),
+    win(2, { appId: "Chrome.UserData.Profile 27" }),
+    win(3, { appId: "Chrome.UserData.Profile 28" }),
+  ];
+  // Local State detection sees NONE of them (shared-Chrome hand-off).
+  const { state, deps } = closeHarness({ mainDirs: [], windowsPass1: windows });
+  deps.detectMainOpenDirs = async () => state.mainDirs;
+  const res = await runBatchClose(deps);
+  assert.deepEqual(res.alreadyClosed, []);
+  assert.deepEqual(res.closed.sort(), ["Profile 26", "Profile 27", "Profile 28"]);
+  assert.deepEqual(state.closeCalls[0].sort(), [1, 2, 3]);
+  assert.equal(state.enumerations.length, 1, "classification enumeration reused, no re-scan");
+});
+
+test("batchClose regression: UI-Opened (assumeOpen) profile never already-closed; unidentified fails named", async () => {
+  const windows = [win(9, { appId: "Chrome.UserData.Profile 29" })]; // unselected only
+  const { deps } = closeHarness({ mainDirs: [], windowsPass1: windows, windowsPass2: windows });
+  const res = await runBatchClose(deps, PROFILES.slice(0, 1), {
+    assumeOpenDirs: ["Profile 26"],
+  });
+  assert.deepEqual(res.alreadyClosed, []);
+  assert.equal(res.failed.length, 1);
+  assert.equal(res.failed[0].dir, "Profile 26");
+  assert.match(res.failed[0].reason, /could not confidently identify/);
+  assert.equal(res.ok, false);
+});
+
+test("batchClose: truly closed profile (no signal, no window) is already closed", async () => {
+  const { state, deps } = closeHarness({ mainDirs: [], windowsPass1: [] });
+  const res = await runBatchClose(deps, PROFILES.slice(0, 1));
+  assert.deepEqual(res.alreadyClosed, ["Profile 26"]);
+  assert.equal(res.failed.length, 0);
+  assert.equal(state.closeCalls.length, 0);
+});

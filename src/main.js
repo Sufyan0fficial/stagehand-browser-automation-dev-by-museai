@@ -383,8 +383,16 @@ ipcMain.handle("batch-close", async (_e, { profileDirs } = {}) => {
       realUserDataDir: userDataDir,
       launcherBaseDir: app.getPath("userData"),
       busyDirs: [...connectingDirs],
+      // Whatever the UI shows Opened must never be classified
+      // already-closed (live bug 2027-01-02: closed 0, already
+      // closed 8, nothing closed).
+      assumeOpenDirs: [...(await openInfo(userDataDir)).openDirs],
       deps: {
         getProcesses: () => chromeProcessesAsync(),
+        // Local State + command lines AND window AppUserModelIDs —
+        // same strongest detection as Batch Open verification and
+        // single Close identification. Local State alone misses
+        // profiles handed off to shared Chrome.
         detectMainOpenDirs: async () => {
           const processes = await chromeProcessesAsync();
           const d = detectOpenProfilesAsync(
@@ -392,7 +400,16 @@ ipcMain.handle("batch-close", async (_e, { profileDirs } = {}) => {
             processes.map((p) => p.commandLine),
             processes.length > 0
           );
-          return d.chromeRunning ? d.detected : [];
+          const dirs = new Set(d.chromeRunning ? d.detected : []);
+          try {
+            const res = await chromeWindowsAsync({ buttons: false });
+            const windows = Array.isArray(res) ? res : res.windows || [];
+            for (const w of windows) {
+              const dir = appIdProfileDir(w.appId);
+              if (dir) dirs.add(dir);
+            }
+          } catch { /* window signal unavailable; other signals decide */ }
+          return [...dirs];
         },
         cdpClose: cdpBrowserClose,
         terminatePid: terminateChromePidAsync,

@@ -24,6 +24,7 @@
 // Stop: checked between profiles/phases; whatever has not been
 // attempted yet is reported as not attempted. All deps async.
 import {
+  appIdProfileDir,
   classifyChromeProcesses,
   launcherDirFor,
   matchChromeWindows,
@@ -200,6 +201,12 @@ export async function batchClose({
   realUserDataDir,
   launcherBaseDir,
   busyDirs = [],
+  // Dirs the UI currently shows Opened (session grace + detected).
+  // Classification must never call these "already closed": live bug
+  // 2027-01-02, 8 open profiles reported already-closed because
+  // batch classification used only Local State / command lines,
+  // which miss profiles handed off to shared Chrome.
+  assumeOpenDirs = [],
   deps,
   verifyTimeoutMs = 15000,
   pollMs = 1000,
@@ -218,13 +225,38 @@ export async function batchClose({
     classifyChromeProcesses(await deps.getProcesses(), { realUserDataDir, launcherBaseDir });
   const classified = await classify();
   const mainOpenDirs = new Set(await deps.detectMainOpenDirs());
+  const assumeOpen = new Set(assumeOpenDirs);
+
+  // Strongest detection first, BEFORE any already-closed decision:
+  // enumerate windows once (titles/AppUserModelID, the signal single
+  // Close proved live) and treat every appId-matched selected
+  // profile as open, even when Local State / command lines miss it
+  // (shared-Chrome hand-off). This enumeration is reused for window
+  // identification below — still ONE enumeration for the batch.
+  const normalize = (res) =>
+    Array.isArray(res) ? { windows: res, timedOut: false, degraded: null, error: null } : res;
+  let earlyPass = null;
+  if (deps.listChromeWindows && profiles.some((p) => !busyRunning.has(p.dir))) {
+    progress(`Batch Close: enumerating Chrome windows once to check what's open…`);
+    log(`Enumerating Chrome windows once (titles/appId) before classifying ${profiles.length} selected profile(s)…`);
+    try {
+      earlyPass = normalize(await deps.listChromeWindows({ buttons: false }));
+    } catch (e) {
+      earlyPass = { windows: [], timedOut: false, degraded: null, error: e.message };
+    }
+    for (const w of earlyPass.windows || []) {
+      const dir = appIdProfileDir(w.appId);
+      if (dir) mainOpenDirs.add(dir);
+    }
+  }
+  const enumFailed = !!(earlyPass && (earlyPass.timedOut || earlyPass.error));
 
   const launcherTargets = [];
   const mainTargets = [];
   for (const p of profiles) {
     const launcherOpen = (classified.launcherPidsByDir.get(p.dir) || []).length > 0;
-    const mainOpen = mainOpenDirs.has(p.dir);
-    if (!launcherOpen && !mainOpen) {
+    const mainOpen = mainOpenDirs.has(p.dir) || assumeOpen.has(p.dir);
+    if (!launcherOpen && !mainOpen && !enumFailed) {
       result.alreadyClosed.push(p.dir);
       log(`↷ ${label(p)} already closed — skipped.`);
     } else if (busyRunning.has(p.dir)) {
@@ -312,12 +344,10 @@ export async function batchClose({
       return finishBatchClose(result, log, progress, finishDiagnostics, closedDirs, mainTargets);
     }
     const mainPids = classified.mainBrowserPids;
-    const normalize = (res) =>
-      Array.isArray(res) ? { windows: res, timedOut: false, degraded: null, error: null } : res;
 
-    progress(`Batch Close: enumerating Chrome windows once for ${mainTargets.length} profile(s)…`);
-    log(`Enumerating Chrome windows once (titles/appId first) to identify ${mainTargets.length} selected profile(s)…`);
-    const pass1 = normalize(await deps.listChromeWindows({ buttons: false }));
+    // Reuse the classification enumeration; only enumerate here if
+    // classification did not (e.g. every selected profile was busy).
+    const pass1 = earlyPass || normalize(await deps.listChromeWindows({ buttons: false }));
     if (pass1.timedOut || pass1.error || !pass1.windows.length) {
       const reason = pass1.timedOut
         ? `window enumeration timed out (${pass1.degraded || "no detail"}); nothing was closed`
